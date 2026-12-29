@@ -1,0 +1,12 @@
+#!/bin/sh
+# 本 repo 是公開的：commit 前擋下金鑰。啟用方式：git config core.hooksPath .githooks
+if ! command -v gitleaks >/dev/null 2>&1; then
+    echo "pre-commit：找不到 gitleaks，無法檢查金鑰，已擋下 commit。" >&2
+    echo "  macOS：brew install gitleaks    Debian / Ubuntu：sudo apt install gitleaks" >&2
+    exit 1
+fi
+cd "$(git rev-parse --show-toplevel)" || exit 1
+if ! gitleaks protect --staged --redact --no-banner -c .gitleaks.toml; then
+    echo "pre-commit：gitleaks 發現疑似金鑰或掃描失敗，已擋下 commit。" >&2
+    exit 1
+fi
