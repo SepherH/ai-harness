@@ -13,7 +13,7 @@ echo 'source ~/ai-harness/claude_start.sh' >> ~/.zshrc
 
 重開終端機，跑 `harness status` 看載入了什麼、還缺哪些工具。
 
-需要 zsh（macOS 預設就是）、git、jq、python3、curl、whois；dig 選用（`ipinfo` 查反向 DNS）。Windows 請用 WSL，尚未驗證。
+需要 zsh（macOS 預設就是）、git 2.31 以上、jq、python3、curl、whois；dig 選用（`ipinfo` 查反向 DNS）。Windows 請用 WSL，尚未驗證。
 
 ## 它會做什麼
 
@@ -27,8 +27,23 @@ echo 'source ~/ai-harness/claude_start.sh' >> ~/.zshrc
 |---|---|
 | `harness status` / `update` / `unlink` | 看狀態 / 更新（先列出變更再問） / 移除連結 |
 | `whereami` | 印出 repo、submodule、分支與變更數 |
+| `/code-review` | commit 前審查：機械檢查加一位獨立審查員，列出問題後等你決定；你明確同意才 commit |
+| `/review-fix` | 審查後直接修必修的問題，修到再審通過；開頭會問一次要不要 commit，也可直接帶 `--fix-only`（不動 git）、`--commit` 或 `--push` |
+| `crcheck` | 機械檢查：shell、Python、JS、PHP、JSON、YAML 等語法，金鑰，debug 殘留，Go 的 vet 與測試；也可單獨執行 |
 | `ipinfo`、`/ipinfo` | 查單一 IP 的組織與位置 |
 | `domaininfo`、`/domaininfo` | 查網域註冊資訊 |
+
+## 第一次用 `/code-review`
+
+在有未提交變更的 git repo 裡開 Claude Code，輸入 `/code-review --no-commit`，只出報告、不改檔也不 commit。習慣之後再用 `/code-review` 或 `/review-fix`。
+
+- 用的是你自己的 Claude 額度。每次至少派一位 Opus 審查員，`/review-fix` 會多次再審，用量明顯較高。
+- 報告與過程檔放在記錄目錄（`echo $CC_LOG_DIR`），不寫進你的專案。內容包含你的程式碼差異，請勿分享到公開場合。
+- 專案自己的規則寫在它的 `CLAUDE.md`，審查會依它判斷。
+- 建議安裝 `gitleaks` 與 `shellcheck`；沒有 `gitleaks` 時只用關鍵字比對金鑰，可能漏掉。
+- `crcheck` 會執行專案裡的程式（例如 `go test`），也可能啟動 Docker 檢查 PHP 語法。審不信任的程式時設 `CRCHECK_NO_EXEC=1`。
+- `semgrep` 要連網取得規則，預設不跑；要用就設 `CRCHECK_SEMGREP=1`。
+- 登入 shell 是 bash 時（Linux、WSL 常見），在 `~/.zshrc` 加 `export CLAUDE_CODE_SHELL=$(command -v zsh)` 並從 zsh 啟動 `claude`，否則 Claude Code 會用 bash 執行指令、找不到這些函式。
 
 ## 設定
 
@@ -37,7 +52,27 @@ echo 'source ~/ai-harness/claude_start.sh' >> ~/.zshrc
 | 放自己的 key 或覆寫 | 複製 `claude_start.local.example.sh` 為 `claude_start.local.sh`（不進版控） |
 | 停用某個模組 | `export AI_HARNESS_DISABLE="08-netinfo-security"`，放在 `source` 之前 |
 | 不要連結 slash command | `export AI_HARNESS_LINK=0`，放在 `source` 之前 |
-| 報告改放別處 | `export AI_HARNESS_HOME=<目錄>`，預設是這個 repo |
+| IP / 網域報告改放別處 | `export AI_HARNESS_HOME=<目錄>`，預設是這個 repo |
+| 審查報告與記錄改放別處 | `export CC_LOG_DIR=<目錄>`，放在 `source` 之前 |
+| 專案專屬的審查設定 | 在該專案放 `.claude/code-review.local.md`，格式見下 |
+
+### 專案專屬的審查設定
+
+`<專案>/.claude/code-review.local.md`，每行一個設定，都可省略；註解要自成一行：
+
+```yaml
+# 改到這些路徑時一定走完整審查
+high_risk_paths:
+  - app/Billing/
+# 用哪個執行中的容器檢查 PHP 語法
+php_container: my-php
+# mv 與重導的空變數檢查也擋下（預設只警告）
+varguard: strict
+# 列在檢查結果裡的測試提示
+test_hint: npm test
+```
+
+要加自己的機械檢查，建立 `claude_start.d/06-crcheck-project.zsh`（不進版控）定義 `_crcheck_project` 函式，寫法見 `06-crcheck.zsh` 內的說明。
 
 ## 加一個功能
 

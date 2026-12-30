@@ -4,6 +4,7 @@
 # shellcheck disable=SC2046 # 要拆成多個變數名
 unset $(git rev-parse --local-env-vars)
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+command -v gitleaks >/dev/null 2>&1 || { echo 'SKIP：沒有 gitleaks，無法測試 pre-commit'; exit 1; }
 root=$(cd "$(dirname "$0")/.." && pwd) || exit 1
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "${T:?}"' EXIT
@@ -22,6 +23,11 @@ printf 'token = "%s_%s"\n' ghp "$(printf 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8')
 git commit -qm secret >/dev/null 2>&1; ok '金鑰擋下' $? 1
 ok '金鑰沒有進入歷史' "$(git rev-list --count HEAD)" 1
 git rm -q --cached b.txt && rm "${T:?}/r/b.txt"
+
+# .gitattributes 的否定樣式會讓 git 印警告、gitleaks 掃描出錯卻回 0
+printf '!x text\n' >"${T:?}/r/.gitattributes" && git add .gitattributes 2>/dev/null
+git commit -qm warn >/dev/null 2>&1; ok '掃描出錯時擋下' $? 1
+git rm -qf --cached .gitattributes 2>/dev/null; rm -f "${T:?}/r/.gitattributes"
 
 mkdir "${T:?}/bin" && for c in git sh; do ln -s "$(command -v $c)" "${T:?}/bin/$c"; done
 echo more >>"${T:?}/r/a.txt" && git add a.txt

@@ -6,7 +6,12 @@ if ! command -v gitleaks >/dev/null 2>&1; then
     exit 1
 fi
 cd "$(git rev-parse --show-toplevel)" || exit 1
-if ! gitleaks protect --staged --redact --no-banner -c .gitleaks.toml; then
+out=$(gitleaks protect --staged --redact --no-banner -c .gitleaks.toml 2>&1)
+rc=$?
+printf '%s\n' "$out" >&2
+# git 只要印出警告，gitleaks 就可能中途停掃，卻仍回 0；兩個字串分屬新版與 8.16（Ubuntu apt）
+case "$out" in *"stderr is not empty"* | *"git error encountered"*) rc=1 ;; esac
+if [ "$rc" -ne 0 ]; then
     echo "pre-commit：gitleaks 發現疑似金鑰或掃描失敗，已擋下 commit。" >&2
     exit 1
 fi

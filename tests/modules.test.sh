@@ -301,16 +301,17 @@ eq 'slash command 不在家目錄建立檔案' "$(ls -A "${T:?}/home")" ''
 # pre-commit 測試與呼叫端隔離：帶 GIT_DIR 時不可動到該 repo，也不受全域 gpgsign 影響（gitleaks 用替身）
 cat >"${T:?}/bin/gitleaks" <<'L'
 #!/bin/sh
-! git diff --cached | grep -q '^+.*ghp_[A-Za-z0-9]'
+[ -z "$(git diff --cached 2>&1 >/dev/null)" ] || echo 'git error encountered'
+! git diff --cached 2>/dev/null | grep -q '^+.*ghp_[A-Za-z0-9]'
 L
 chmod +x "${T:?}/bin/gitleaks"
 mkrepo "${T:?}/victim"; cd "${T:?}"; cp "${T:?}/victim/.git/config" "${T:?}/victim.config"
 printf '[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n' >"${T:?}/gpg.config"
-out=$(GIT_DIR=$T/victim/.git sh "$root/tests/pre-commit.test.sh" 2>&1); eq 'pre-commit 測試：帶 GIT_DIR' "$out" 'pass=4 fail=0'
+out=$(GIT_DIR=$T/victim/.git sh "$root/tests/pre-commit.test.sh" 2>&1); eq 'pre-commit 測試：帶 GIT_DIR' "$out" 'pass=5 fail=0'
 eq 'pre-commit 測試：不在呼叫端 repo 建 commit' "$(git -C "${T:?}/victim" rev-list --count HEAD)" 1
 eq 'pre-commit 測試：不改呼叫端 repo 設定' "$(cat "$T/victim/.git/config")" "$(cat "$T/victim.config")"
-out=$(GIT_CONFIG_GLOBAL=$T/gpg.config sh "$root/tests/pre-commit.test.sh" 2>&1); eq 'pre-commit 測試：全域 gpgsign' "$out" 'pass=4 fail=0'
-out=$(GIT_CONFIG_NOSYSTEM=0 GIT_CONFIG_SYSTEM=$T/gpg.config sh "$root/tests/pre-commit.test.sh" 2>&1); eq 'pre-commit 測試：系統 gpgsign' "$out" 'pass=4 fail=0'
+out=$(GIT_CONFIG_GLOBAL=$T/gpg.config sh "$root/tests/pre-commit.test.sh" 2>&1); eq 'pre-commit 測試：全域 gpgsign' "$out" 'pass=5 fail=0'
+out=$(GIT_CONFIG_NOSYSTEM=0 GIT_CONFIG_SYSTEM=$T/gpg.config sh "$root/tests/pre-commit.test.sh" 2>&1); eq 'pre-commit 測試：系統 gpgsign' "$out" 'pass=5 fail=0'
 
 print "pass=$pass fail=$fail"
 (( fail == 0 ))

@@ -1,0 +1,1665 @@
+#!/usr/bin/env bash
+# crgate — commit 授權綁定待提交內容（HEAD + tree + message 指紋）
+set -euo pipefail
+# 這些變數會改變 pathspec 解讀，讓 :(top) / :(exclude) 失效而漏報
+unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
+SUBS='' SUBS_READY='' # load_subs 用；不先清掉會沿用呼叫端環境的同名變數
+
+usage() {
+  cat <<'USAGE'
+用法:
+  crgate check [--staged] [-- <審查範圍路徑>...]
+      審查前檢查真實 index 是否與審查範圍一致（唯讀）。不一致 rc 3，逐行印 INDEX <類別>: <檔>：
+        範圍外已 stage     已 stage 但不在審查範圍（未給範圍 = 整個 repo，不檢查此項）
+        只 stage 一部分    同檔另有未 stage 變更（僅 --staged 時檢查）
+        刪除但仍在磁碟     git rm --cached 後檔案還在且未被 ignore，git add 會把它加回來
+  crgate capture --run <14 位數字> --round <n> --group <g> --policy strict|basic
+                 [--staged] [--delta-from <n>] --out <diff 檔> -- <路徑>...
+      產生送審用的 diff（HEAD → 待提交內容）並留下送審紀錄；不改動真實 index 與工作樹。
+      輸出: RUN=<ID> ROUND=<n> GROUP=<g> DIFF=<diff 檔的 sha256>
+            GONE <檔>    已消失：HEAD 與待提交內容都沒有這個檔，但同一 run 先前送審過，或曾是已登記問題的位置
+                         （例如新檔被刪掉當作修復）。給目錄（含 repo 根）時，其下符合者都列出。
+                         一檔一行；仍算本組路徑、可當 review= 的依據。完整送審的 diff 內看不到它，須轉告 reviewer。
+            BINARY <檔>  真正的二進位（新版含 NUL；刪除時看刪除前的內容），diff 看不到內容。一檔一行，須轉告 reviewer。
+                         舊版含 NUL、新版是文字時，diff 以空內容為基準輸出新版全文（看起來像新檔）。
+        --staged           以真實 index 為待提交內容；未給則比照 snap 模擬 `git add --all`
+        --delta-from <n>   diff 改為「第 n 輪同組 → 這次」，只供修復回饋，不算送審證據
+      --out 已存在、同 round + group 重複、同一輪不同組的路徑重疊、同一 run 改 policy 或換 repo → rc 2。
+      路徑在 HEAD 與待提交內容都不存在、同一 run 又從未送審過也沒有登記過問題 → rc 2（給的是現存目錄時不檢查）。
+      <g> 只收英數、底線、連字號。
+  以下三個子指令（用法同為 crgate <子指令> …）登記審查結果；run 須已有 capture 紀錄，紀錄損毀時拒絕追加（rc 2）：
+  crgate reviewed --run <ID> --round <n> --group <g> --findings <報告檔>
+      讀報告內唯一一個機器區塊並整份記下，印出每個問題的完整編號（r<輪>-<組>-<流水號>）。格式：
+        CRGATE-REPORT v1
+        run=<ID> round=<n> group=<g> diff=<對收到的 diff 檔實算的 sha256>
+        status=<DONE|PARTIAL>
+        finding=<流水號>|<RED|IMPORTANT|GENERAL|BLUE>|<new|existing>|<D1–D7|secret|go|rule|->|<檔:行>
+        review=<完整編號>|<accept|reject>|<依據的檔；多檔就寫多行>
+        total=RED:<n>,IMPORTANT:<n>,GENERAL:<n>,BLUE:<n>
+        CRGATE-END
+      檔案路徑一律相對 repo 根目錄。依據的檔須在本組送審路徑內，且包含該問題所在的檔。
+      問題的位置須是檔案（submodule 寫它本身的路徑）：是目錄，或 HEAD / index / 工作樹 / 同一 run 先前紀錄都沒有 → rc 1。
+      在 submodule 或巢狀 repo 內（某層上層目錄含 .git，或在 HEAD / index / 同一 run 先前紀錄內是 submodule）、
+      經過 symlink 目錄、或大小寫與 git 內的不同 → 同樣 rc 1，訊息會指出該寫的路徑。
+      同一 run 先前送審紀錄內就有的檔不受這項限制。
+      任何一處不符、或同一份報告已用過 → rc 1，整份不記錄，視為沒審過。
+      PARTIAL 照樣記下問題，但不算審完，其中的 accept 也不採計。記錄後不得再改動或移走報告檔，否則 snap 會擋。
+  crgate reviewed --run <ID> --round <n> --group <g> --self [--accept <完整編號>=<檔>]...
+      主控自審。只限 policy basic、只限完整送審（非 delta），且同一 run 先前至少有一次 reviewer 審完，否則 rc 1。
+      印「主控自審」；reviewer 沒看過的檔另印 SELF-NEW <檔>
+      （列入送審但當時沒有變更的檔，diff 內看不到，不算看過）。
+  crgate add --run <ID> --level <RED|IMPORTANT> --origin <new|existing> --criterion <D1–D7|secret|go|rule|->
+      --at <檔:行> --src <main|codex>
+      登記 reviewer 報告以外的必修項，印出編號 m-<n>；之後同樣須經 review= 認可或 waive。
+      位置的限制同 reviewed，不符 → rc 1，不記錄。
+  crgate waive --run <ID> --kind existing|user --id <編號> --reason <文字>
+      忽略一筆問題。existing 只收標 existing 的筆；user 限用戶在對話中明確選擇忽略，--reason 為用戶原話。
+      crcheck 的 FAIL 以 crcheck:<區塊名> 為編號、只收 user，可忽略的區塊：syntax varguard conflict laravel semgrep。
+      判準 D3 / D7 / secret / go / rule、其他 crcheck 區塊、不存在的編號 → rc 1。
+  crgate snap [--run <ID> [--unreviewed <路徑>=<理由>]...] --msg-file <檔> -- <檔案>...
+      以暫存 index 模擬 `git add --all -- <檔案>...`，算出 HEAD+tree+message 指紋。
+      輸出: CRGATE=<TOKEN> 與 tree=<TREE>；不改動真實 index 與工作樹。
+      清單外另有已 stage 的變更、清單內有「刪除但仍在磁碟」、或清單內的檔已改成目錄且其下有未列入的檔 → rc 3，不出 token。
+      印 skip-add=<檔> 者已 stage 為刪除、或會隨清單內的 symlink 一起刪除，之後真正 git add 時不要列（列了會找不到路徑）。
+      印 add-u=<檔> 者已追蹤、但位於被 ignore 的目錄，git add 會拒絕：真正 git add 時也不要列，
+      另以 `git --literal-pathspecs add -u -- <這些檔>` 加入。
+      帶 --run：上述檢查全過後再查下列各項，任一不符 → rc 4，不出 token：
+        UNREVIEWED <檔>（<原因>）   每個要提交的變更都必須等於它最後一次完整送審的內容且已審完
+        UNRESOLVED <編號> <檔:行>   每筆 RED / IMPORTANT 都必須已 waive，或最後一次完整送審的 review= 為 accept
+                                    且當時依據的檔與要提交的內容相同（當時已消失的檔須仍不存在；
+                                    它現在是目錄時，其下的檔也須與當時相同；它的上層在當時或現在是 symlink
+                                    或 submodule 時，整個 tree（--unreviewed 的檔除外）須與當時相同：把本次全部變更放在同一組重新認可）
+        REPORT-CHANGED <報告檔>     已記錄的報告被改動或讀不到
+        MECHANICAL <區塊>           crcheck 有未 waive 的 FAIL；跑不起來或輸出無法解析也算。
+                                    檔名以冒號開頭，或含雙引號、反斜線、控制字元 → crcheck 查不到，一律算
+                                    （刪除與改名的舊路徑沒有新內容，不算）
+        成功時另印 WAIVED / UNREVIEWED-OK / 主控自審 / SELF-NEW 各行，以及：
+          MECHANICAL-WARN <crcheck 原行>  crcheck 不擋但要人工判讀的 WARN；該查卻沒查的項目
+                                        （Skipped — 未檢查：<原因>，如缺工具或設了 CRCHECK_NO_EXEC）。不適用的項目（Skipped (<原因>)）不印。
+                                        只印區塊行；命中的內容請直接執行 crcheck 查看
+          CRCHECK-OVERRIDE <路徑>       這次用的是 CRGATE_CRCHECK 指定的替身，不是真正的 crcheck
+          主控自審認可 <編號> <檔:行>   這筆必修項是由主控自審認可，不是 reviewer
+          BINARY <檔>                   真正的二進位，送審 diff 看不到內容（定義同 capture）
+        自訂檢查：06-crcheck.zsh 同目錄若有 06-crcheck-project.zsh（須定義函式 _crcheck_project），會一併載入執行；
+              載入失敗（語法錯、最後一個指令失敗、沒有定義該函式）視同 crcheck 跑不起來。用 CRGATE_CRCHECK 時不載入。
+        --unreviewed <路徑>=<理由>  明列放行不審的檔（以第一個 = 分隔），成功時印 UNREVIEWED-OK；
+                                    路徑須在提交清單內，不得是目錄或萬用字元，否則 rc 2。
+        注意：--run 會跑 crcheck，而 crcheck 會以你的身分執行被審 repo 自己的測試（如 go test），它們做什麼由該 repo 決定。
+              審不信任的程式時設 CRCHECK_NO_EXEC=1（原樣傳給 crcheck，由它略過這些執行）；
+              沒跑的項目不會擋，只以 MECHANICAL-WARN 列出。
+      不帶 --run：不核對，成功時多印一行 NO-RUN 未核對審查證據。
+  crgate verify <token> --msg-file <檔>
+      以真實 index 的 tree 重算指紋並比對；相同 rc 0，不同 rc 1。
+  crgate -h | --help
+回傳碼: 0 成功 / 1 指紋不符，或報告、自審、登記、忽略不被接受（未記錄） / 2 用法或環境錯誤 / 3 index 與範圍或清單不一致 / 4 審查證據不足（僅 snap --run）
+環境變數: CC_LOG_DIR 紀錄根目錄（預設：Linux ~/.local/state/claude-start，macOS ~/Library/Logs/claude-start）
+          CRGATE_CRCHECK 以此執行檔取代 crcheck（僅供測試）
+          CRCHECK_NO_EXEC 設為 1 時 crcheck 不執行被審 repo 內的程式（見 snap --run）
+需要 git 2.31 以上，較舊的版本一律 rc 2。
+USAGE
+}
+
+# 審查紀錄格式。目錄：<紀錄根目錄>/code-review/gate/<RUN_ID>/（紀錄根目錄見 usage 的 CC_LOG_DIR）
+# 只追加：檔案建立後不改不刪，reviews 只往檔尾加行。欄位以單一空白分隔；路徑一律放在 TAB 之後直到行尾。
+#   run                      第一次 capture 時建立，共 3 行：
+#                              crgate-run v1
+#                              policy=<strict|basic>
+#                              repo=<toplevel>
+#   captures/r<round>-<group> 送審紀錄，一次 capture 一檔，寫完才以 ln 放上（不會有寫一半的檔，重複也會失敗）：
+#                              capture <round> <group> <full|delta> <HEAD|NOHEAD> <tree> <diff sha256>TAB<diff 檔絕對路徑>
+#                              head <mode> <物件 id>TAB<相對 toplevel 的路徑>    HEAD 內本組每個路徑一行
+#                              tree <mode> <物件 id>TAB<相對 toplevel 的路徑>    送審 tree 內本組每個路徑一行
+#                              gone TAB<相對 toplevel 的路徑>                 已消失的路徑一行（gone 與 TAB 之間沒有空白）
+#                              end <head 行數 + tree 行數 + gone 行數>
+#                            只有 head 行 = 送審時已刪除；只有 tree 行 = 新檔；
+#                            gone 行 = HEAD 與送審 tree 都沒有，但同一 run 先前的送審紀錄或已登記問題的位置有（舊紀錄沒有這種行）。
+#   reviews                  審完紀錄，每筆一行；同 round + group 有多筆時以最後一筆為準：
+#                              review <round> <group> <DONE|PARTIAL> <reviewer|self>[TAB<其他欄位>]
+#                            其他欄位為 report=<n> 時指向 reports/<n>，其餘內容不解讀。reviewed 一律會寫 report=<n>。
+#   reports/<n>              一份報告（或一次主控自審）一檔，以 ln 放上。reviews 有一行指到它才生效：
+#                            先放檔、後加行，中斷時留下的檔沒有人指到，等於整份沒記。
+#                              report <round> <group> <DONE|PARTIAL> <reviewer|self> <報告 sha256，自審為 ->TAB<報告絕對路徑，自審為 ->
+#                              finding <完整編號> <等級> <new|existing> <判準>TAB<檔:行>
+#                              verdict <完整編號> <accept|reject>TAB<依據的檔>    一檔一行
+#                              end <finding 行數 + verdict 行數>
+#   manual/<n>               add 登記的必修項，編號 m-<n>，以 ln 放上，單行：finding <等級> <new|existing> <判準> <main|codex>TAB<檔:行>
+#   waives/<n>               以 ln 放上，單行：waive <編號> <existing|user>TAB<理由>；同一編號以最後一筆為準
+#                            manual 與 waives 的 <n> 從 1 起連號，缺號視為損毀。
+# 任何一處不合格式 → 整個 run 視為紀錄損毀：snap 不放行（rc 4），其他子指令拒絕追加（rc 2）。
+
+die2() { printf 'crgate: %s\n' "$*" >&2; exit 2; }
+die1() { printf 'crgate: 不接受，未記錄: %s\n' "$*" >&2; exit 1; }
+
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | cut -d' ' -f1
+  else
+    die2 '找不到 sha256sum 或 shasum'
+  fi
+}
+
+# 舊版 git rev-parse 遇到不認得的 --path-format 會原樣印出並回 0，不會報錯，之後就用錯 index：只能先比版本
+require_git() {
+  local ver
+  ver=$(git --version) || die2 '無法執行 git'
+  [[ "$ver" =~ ^git\ version\ ([0-9]+)\.([0-9]+) ]] || die2 "無法解析 git 版本: $ver"
+  ((BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 31))) || die2 "需要 git 2.31 以上，目前是: $ver"
+}
+
+require_repo() {
+  # 不藏 git 的 stderr：擁有者不同（safe.directory）等原因也會失敗，只說不在 repo 內會誤導
+  TOPLEVEL=$(git rev-parse --show-toplevel) || die2 '不在 git repo 內'
+  [[ -n "$TOPLEVEL" ]] || die2 '不在 git repo 內（無工作樹）'
+}
+
+require_msg() {
+  [[ -n "${MSG_FILE:-}" ]] || die2 '缺少 --msg-file'
+  [[ -f "$MSG_FILE" ]] || die2 "message 檔不存在: $MSG_FILE"
+  [[ -r "$MSG_FILE" ]] || die2 "message 檔不可讀: $MSG_FILE"
+}
+
+head_rev() {
+  git rev-parse -q --verify HEAD 2>/dev/null || printf 'NOHEAD'
+}
+
+fingerprint() { # $1=HEAD $2=TREE $3=MSG
+  printf '%s\n%s\n%s\n' "$1" "$2" "$3" | sha256 | cut -c1-16
+}
+
+# 印出 index 相對 HEAD 有變更的檔（NUL 分隔、相對 toplevel）；參數為額外 git diff 選項與 pathspec
+staged_z() { git diff --cached --name-only --no-renames --no-relative --ignore-submodules=none -z "$@"; }
+
+# git add 是否會把 $1（相對 toplevel）加回來：只認 git 自己列為未追蹤的同名檔
+readd_by_git() {
+  local q
+  while IFS= read -r -d '' q; do
+    [[ "$q" == "$1" || "$q" == "$1/" ]] && return 0
+  done < <(git -C "$TOPLEVEL" --literal-pathspecs ls-files --others --exclude-standard -z -- "$1")
+  return 1
+}
+
+# 把路徑轉成不解讀特殊字元的 pathspec，放進 LIT；:(top) 是本檔自己給的「整個 repo」，原樣保留
+literal_specs() {
+  local f
+  LIT=()
+  for f in "$@"; do
+    if [[ "$f" == ':(top)' ]]; then LIT+=("$f"); else LIT+=(":(literal)$f"); fi
+  done
+}
+
+# 已 stage 為刪除、檔案仍在磁碟且未被 ignore 者；$@ = 路徑
+report_deleted_on_disk() {
+  local p rc=0
+  literal_specs "$@"
+  while IFS= read -r -d '' p; do
+    readd_by_git "$p" || continue
+    printf 'INDEX 刪除但仍在磁碟: %s\n' "$p"; rc=3
+  done < <(staged_z --diff-filter=D -- "${LIT[@]}")
+  return "$rc"
+}
+
+# 迴圈讀 < <(git …) 拿不到 git 的 rc，先驗一次路徑合法，失敗即 rc 2
+require_pathspecs() {
+  git ls-files -- "$@" >/dev/null || die2 '讀取 index 失敗，或路徑無效（空字串、repo 外）'
+}
+
+# 已 stage 但不在 $@ 範圍內者
+report_outside() {
+  local p f rc=0 spec=(':(top)')
+  for f in "$@"; do spec+=(":(exclude,literal)$f"); done
+  while IFS= read -r -d '' p; do
+    printf 'INDEX 範圍外已 stage: %s\n' "$p"; rc=3
+  done < <(staged_z -- "${spec[@]}")
+  return "$rc"
+}
+
+# $1 在 HEAD 或 index 是檔案、現在是目錄時，目錄下未列入清單的檔（未追蹤或已 stage）會一起進 commit；$@ = 清單全部路徑
+report_unlisted_in_dir() {
+  local f=$1 g p rc=0 in_index=0 head_entry spec
+  [[ -d "$f" && ! -L "$f" ]] || return 0
+  if git rev-parse -q --verify ":./$f" >/dev/null 2>&1; then in_index=1; fi
+  head_entry=$(git --literal-pathspecs ls-tree HEAD -- "$f" 2>/dev/null) || head_entry=''
+  # HEAD 內是檔案、symlink 或 submodule 都要查；沒有這個路徑、或本來就是目錄（040000）才略過
+  ((in_index)) || [[ -n "$head_entry" && "$head_entry" != '040000 '* ]] || return 0
+  spec=(":(literal)${f%/}/") # 結尾 / = 只比對目錄下的檔，不含該路徑本身
+  for g in "$@"; do [[ "$g" == "$f" ]] || spec+=(":(exclude,literal)$g"); done
+  while IFS= read -r -d '' p; do
+    printf 'INDEX 檔案改成目錄，其下有未列入的檔: %s\n' "$p"; rc=3
+  done < <(git ls-files --others --exclude-standard -z --full-name -- "${spec[@]}"; ((in_index)) || staged_z --ita-visible-in-index --diff-filter=A -- "${spec[@]}") # index 有該路徑本身（含 submodule）時，其下不會另有已 stage 的檔
+  return "$rc"
+}
+
+# $1 仍在 index，但某層上層目錄已改成 symlink 且該 symlink 在清單內：git add 那個 symlink 就會移除 $1，單獨 add $1 反而報錯；$2.. = 清單全部路徑
+removed_by_link() {
+  local p=$1 g link
+  shift
+  [[ -n "$(git --literal-pathspecs ls-files --cached -- "$p")" ]] || return 1
+  while [[ "$p" == */* ]]; do
+    p=${p%/*}
+    [[ -L "$p" ]] || continue
+    for g in "$@"; do [[ "$g" == "$p" ]] && return 0; done
+    # 字面不同（./d、絕對路徑）也可能是同一個；正規化會開行程，字面比不到才做
+    norm_path "$p" || continue
+    link=$NORM
+    for g in "$@"; do norm_path "$g" && [[ "$NORM" == "$link" ]] && return 0; done
+  done
+  return 1
+}
+
+cmd_check() {
+  local staged=0 scope=() rc=0 p
+  while (($#)); do
+    case "$1" in
+      --staged) staged=1; shift ;;
+      --) shift; scope=("$@"); break ;;
+      *) die2 "check 未知參數: $1" ;;
+    esac
+  done
+  require_repo
+  git diff --cached --quiet || (($? == 1)) || die2 'git diff --cached 失敗'
+  ((${#scope[@]})) || scope=(':(top)')
+  require_pathspecs "${scope[@]}"
+  if [[ "${scope[0]}" != ':(top)' ]]; then report_outside "${scope[@]}" || rc=3; fi
+  if ((staged)); then
+    literal_specs "${scope[@]}"
+    while IFS= read -r -d '' p; do
+      # submodule 只比指標：裡面的髒檔再 git add 也不會進 commit；明確指定才不受使用者的 submodule.*.ignore 影響
+      git -C "$TOPLEVEL" --literal-pathspecs diff --quiet --ignore-submodules=dirty -- "$p" && continue
+      printf 'INDEX 只 stage 一部分: %s\n' "$p"; rc=3
+    done < <(staged_z --diff-filter=d -- "${LIT[@]}")
+  fi
+  report_deleted_on_disk "${scope[@]}" || rc=3
+  ((rc == 0)) && printf 'CRGATE CHECK OK\n'
+  return "$rc"
+}
+
+TMP_INDEX='' TMP_RAW='' TMP_DIFF='' TMP_REC=''
+cleanup() {
+  [[ -z "$TMP_INDEX" ]] || rm -f "${TMP_INDEX:?}" "${TMP_INDEX:?}.lock"
+  [[ -z "$TMP_RAW" ]] || rm -f "${TMP_RAW:?}"
+  [[ -z "$TMP_DIFF" ]] || rm -f "${TMP_DIFF:?}"
+  [[ -z "$TMP_REC" ]] || rm -f "${TMP_REC:?}"
+}
+
+tmp_add() { GIT_INDEX_FILE="$TMP_INDEX" git --literal-pathspecs add "$@"; }
+
+# $1 本身已追蹤（目錄不算）、位於被 ignore 的目錄，git add 會拒絕它
+refused_by_ignore() {
+  file_norm "$1"
+  [[ -n "$NORM" ]] && git rev-parse -q --verify ":0:$NORM" >/dev/null 2>&1 || return 1
+  # check-ignore 不支援 --literal-pathspecs；:(top) 讓冒號開頭的檔名不被當成語法，其餘字元它本來就照字面看
+  git check-ignore -q --no-index -- ":(top)$NORM" 2>/dev/null || return 1
+  ! tmp_add --all --dry-run -- "$1" >/dev/null 2>&1
+}
+
+# 在暫存 index（TMP_INDEX）模擬 `git add --all -- $@`；印出 skip-add=、add-u= 行。snap 與 capture 共用
+simulate_index() {
+  local f err addable=() plain=() add_u=()
+  # 已 stage 為刪除的路徑（含 git mv 舊路徑）：index 已是要提交的樣子，git add 反而會找不到
+  for f in "$@"; do
+    if removed_by_link "$f" "$@" || [[ -z "$(git --literal-pathspecs ls-files --cached --others --exclude-standard -- "$f")" \
+      && -n "$(git --literal-pathspecs diff --cached --name-only --no-renames --no-relative --ignore-submodules=none --diff-filter=D -- "$f")" ]]; then
+      [[ "$f" != *$'\n'* ]] || die2 '檔名含換行，不支援'
+      printf 'skip-add=%s\n' "$f"
+    else
+      addable+=("$f")
+    fi
+  done
+
+  local real_index
+  # --git-path 在子目錄下回傳 cwd 相對路徑；強制絕對路徑（git >= 2.31，已由 require_git 確認）
+  real_index=$(git rev-parse --path-format=absolute --git-path index) \
+    || die2 '無法取得 index 路徑'
+
+  TMP_INDEX=$(mktemp "${TMPDIR:-/tmp}/crgate-index.XXXXXX") || die2 'mktemp 失敗'
+  trap cleanup EXIT
+  if [[ -f "$real_index" ]]; then
+    # -p 必帶：保留 index mtime，否則 git 會把「同一秒內、同大小」的改動當成沒變，tree 算到舊內容
+    cp -p "$real_index" "${TMP_INDEX:?}" || die2 'cp index 失敗'
+  else
+    rm -f "${TMP_INDEX:?}" # 讓 git 自行建立空 index（空檔會被視為損毀）
+  fi
+
+  ((${#addable[@]})) || return 0
+  if err=$(tmp_add --all -- "${addable[@]}" 2>&1 >/dev/null); then
+    [[ -z "$err" ]] || printf '%s\n' "$err" >&2
+    return 0
+  fi
+  # 失敗才逐檔找原因，平常不多花行程。git add 失敗時仍可能已改了一部分，先還原暫存 index
+  [[ ! -f "$real_index" ]] || cp -p "$real_index" "${TMP_INDEX:?}" || die2 'cp index 失敗'
+  for f in "${addable[@]}"; do
+    if refused_by_ignore "$f"; then add_u+=("$f"); else plain+=("$f"); fi
+  done
+  if ((${#add_u[@]} == 0)); then
+    printf '%s\n' "$err" >&2
+    die2 'git add（暫存 index）失敗'
+  fi
+  ((${#plain[@]} == 0)) || tmp_add --all -- "${plain[@]}" >/dev/null || die2 'git add（暫存 index）失敗'
+  tmp_add -u -- "${add_u[@]}" >/dev/null || die2 'git add -u（暫存 index）失敗'
+  for f in "${add_u[@]}"; do
+    [[ "$f" != *$'\n'* ]] || die2 '檔名含換行，不支援'
+    printf 'add-u=%s\n' "$f"
+  done
+}
+
+require_run_id() { [[ "$1" =~ ^[0-9]{14}$ ]] || die2 "RUN_ID 須為 14 位數字: $1"; }
+
+make_tmp() { mktemp "${TMPDIR:-/tmp}/crgate-tmp.XXXXXX" || die2 'mktemp 失敗'; }
+
+empty_tree() { git hash-object -t tree /dev/null || die2 '無法取得空樹 id'; }
+
+# 只讀物件 id 與 mode 的 git diff 選項；輸出先落檔、確認 git 成功後才解析
+RAW_OPTS=(--raw --no-abbrev -z --no-renames --no-relative --ignore-submodules=none --no-color -O/dev/null)
+RE_RAW='^:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) [A-Z]$'
+
+# 讀一筆 TMP_RAW（fd 3）：RAW_PATH、RAW_OLD、RAW_NEW（"<mode> <id>"，不存在為空字串）；沒有下一筆 → rc 1
+next_raw() {
+  local meta
+  IFS= read -r -d '' meta <&3 || return 1
+  IFS= read -r -d '' RAW_PATH <&3 || die2 'git diff 輸出不完整'
+  [[ "$meta" =~ $RE_RAW ]] || die2 "無法解析 git diff 輸出: $meta"
+  RAW_OLD="${BASH_REMATCH[1]} ${BASH_REMATCH[3]}"
+  RAW_NEW="${BASH_REMATCH[2]} ${BASH_REMATCH[4]}"
+  [[ "$RAW_OLD" != '000000 '* ]] || RAW_OLD=''
+  [[ "$RAW_NEW" != '000000 '* ]] || RAW_NEW=''
+  [[ "$RAW_PATH" != *$'\n'* ]] || die2 '檔名含換行，不支援'
+}
+
+# 問題編號、判準的格式（報告、紀錄、參數共用）
+RE_ID='r[1-9][0-9]{0,8}-[A-Za-z0-9_-]+-[1-9][0-9]{0,8}|m-[1-9][0-9]{0,8}'
+RE_CRIT='D[1-7]|secret|go|rule|-'
+
+# 載入一個 run 的全部紀錄。結果：
+#   RUN_DIR、RUN_POLICY（空 = 還沒有任何紀錄）、RUN_ERR（非空 = 紀錄損毀的原因）
+#   CAPS[c]="<round> <group> <full|delta> <tree>"；ENTRIES[]="<c> <head|tree> <mode> <id>TAB<路徑>" 或 "<c> goneTAB<路徑>"
+#   CAP_SHA[c]、CAP_OUT[c]=送審 diff 的 sha256 與路徑
+#   REVIEWS[]="<round> <group> <DONE|PARTIAL> <reviewer|self>"
+#   REPORTS[]="<sha256>TAB<報告路徑>"；FINDINGS[]="<編號> <等級> <new|existing> <判準>TAB<檔:行>"
+#   VERDICTS[]="<編號> <REVIEWS 索引> <c> <DONE|PARTIAL> <accept|reject>TAB<依據的檔>"；WAIVES[]="<編號> <existing|user>TAB<理由>"
+load_run() {
+  local f line
+  RUN_POLICY='' RUN_ERR='' CAPS=() CAP_SHA=() CAP_OUT=() ENTRIES=() REVIEWS=() REPORTS=() FINDINGS=() VERDICTS=() WAIVES=()
+  # Linux 沒有 ~/Library，預設改放 XDG 慣用的 state 目錄；有設 CC_LOG_DIR 時不讀 HOME
+  local log_root=${CC_LOG_DIR:-}
+  if [[ -z "$log_root" ]]; then
+    if [[ "$OSTYPE" == linux* ]]; then log_root=$HOME/.local/state/claude-start; else log_root=$HOME/Library/Logs/claude-start; fi
+  fi
+  RUN_DIR="$log_root/code-review/gate/$1"
+  if [[ -e "$RUN_DIR/run" ]]; then
+    load_binding || { RUN_ERR='run 檔損毀'; return 0; }
+  fi
+  for f in "$RUN_DIR"/captures/*; do
+    [[ -e "$f" ]] || continue
+    load_capture "$f" || { RUN_ERR="送審紀錄損毀 ${f##*/}"; return 0; }
+  done
+  if [[ -e "$RUN_DIR/reviews" ]]; then
+    load_reviews || { RUN_ERR='審完紀錄損毀'; return 0; }
+  fi
+  load_numbered manual || { RUN_ERR='手動登記紀錄損毀'; return 0; }
+  load_numbered waives || { RUN_ERR='忽略紀錄損毀'; return 0; }
+  if [[ -z "$RUN_POLICY" ]] && ((${#CAPS[@]} + ${#REVIEWS[@]} + ${#FINDINGS[@]} + ${#WAIVES[@]})); then RUN_ERR='缺少 run 檔'; fi
+}
+
+# 供追加紀錄的子指令使用：run 必須存在且完好
+load_run_for_append() {
+  require_repo
+  load_run "$1"
+  [[ -z "$RUN_ERR" ]] || die2 "${RUN_ERR}，拒絕追加"
+  [[ -n "$RUN_POLICY" ]] || die2 "此 run 還沒有送審紀錄: $1"
+  load_known
+  trap cleanup EXIT
+}
+
+load_binding() {
+  local ver policy repo
+  { IFS= read -r ver && IFS= read -r policy && IFS= read -r repo; } <"$RUN_DIR/run" || return 1
+  [[ "$ver" == 'crgate-run v1' && "$repo" == repo=/* ]] || return 1
+  case "$policy" in policy=strict|policy=basic) RUN_POLICY=${policy#policy=} ;; *) return 1 ;; esac
+  [[ "$repo" == "repo=$TOPLEVEL" ]] || die2 "RUN_ID 已屬於另一個 repo: ${repo#repo=}"
+}
+
+load_capture() { # $1=紀錄檔；格式不符 → rc 1
+  local line n=0 c=${#CAPS[@]} ended=0
+  local re_cap='^capture ([1-9][0-9]{0,8}) ([A-Za-z0-9_-]+) (full|delta) (NOHEAD|[0-9a-f]{40,64}) ([0-9a-f]{40,64}) ([0-9a-f]{64})$'
+  local re_ent='^((head|tree) [0-7]{6} [0-9a-f]{40,64}|gone)$'
+  {
+    IFS= read -r line || return 1
+    [[ "$line" == *$'\t'/* && "${line%%$'\t'*}" =~ $re_cap ]] || return 1
+    [[ "${1##*/}" == "r${BASH_REMATCH[1]}-${BASH_REMATCH[2]}" ]] || return 1
+    CAPS+=("${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]} ${BASH_REMATCH[5]}")
+    CAP_SHA+=("${BASH_REMATCH[6]}")
+    CAP_OUT+=("${line#*$'\t'}")
+    while IFS= read -r line; do
+      ((ended == 0)) || return 1
+      if [[ "$line" == "end $n" ]]; then ended=1; continue; fi
+      [[ "$line" == *$'\t'?* && "${line%%$'\t'*}" =~ $re_ent ]] || return 1
+      ENTRIES+=("$c $line")
+      n=$((n + 1))
+    done
+    ((ended)) && [[ -z "$line" ]] || return 1
+  } <"$1" || return 1
+}
+
+load_reviews() {
+  local line meta entry re='^review ([1-9][0-9]{0,8} [A-Za-z0-9_-]+ (DONE|PARTIAL) (reviewer|self))$'
+  {
+    while IFS= read -r line; do
+      meta=${line%%$'\t'*}
+      [[ "$meta" =~ $re ]] || return 1
+      entry=${BASH_REMATCH[1]}
+      if [[ "$line" == *$'\treport='* ]]; then load_report "${line#*$'\t'report=}" "$entry" || return 1; fi
+      REVIEWS+=("$entry")
+    done
+    [[ -z "$line" ]] || return 1 # 最後一行沒有換行 = 沒寫完
+  } <"$RUN_DIR/reviews" || return 1
+}
+
+# 找出 round=$1 group=$2 的送審紀錄 → CAP_IDX；沒有 → rc 1
+find_cap() {
+  for ((CAP_IDX = 0; CAP_IDX < ${#CAPS[@]}; CAP_IDX++)); do
+    [[ "${CAPS[CAP_IDX]}" != "$1 $2 "* ]] || return 0
+  done
+  return 1
+}
+
+load_report() { # $1=reports 內的編號 $2=reviews 那一行的 "<round> <group> <status> <source>"；格式不符 → rc 1
+  local line meta round group status source sha n=0 ended=0
+  local re_f="^finding (($RE_ID) (RED|IMPORTANT|GENERAL|BLUE) (new|existing) ($RE_CRIT))\$"
+  local re_v="^verdict ($RE_ID) (accept|reject)\$"
+  [[ "$1" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+  read -r round group status source <<<"$2" || return 1
+  find_cap "$round" "$group" || return 1
+  {
+    IFS= read -r line || return 1
+    meta=${line%%$'\t'*}; sha=${meta##* }
+    [[ "$line" == *$'\t'?* && "$meta" == "report $2 $sha" ]] || return 1
+    if [[ "$source" == reviewer ]]; then
+      [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+      REPORTS+=("$sha"$'\t'"${line#*$'\t'}")
+    else
+      [[ "$sha" == - ]] || return 1
+    fi
+    while IFS= read -r line; do
+      ((ended == 0)) || return 1
+      if [[ "$line" == "end $n" ]]; then ended=1; continue; fi
+      [[ "$line" == *$'\t'?* ]] || return 1
+      meta=${line%%$'\t'*}; line=${line#*$'\t'}
+      if [[ "$meta" =~ $re_f ]]; then
+        [[ "${BASH_REMATCH[2]}" == "r$round-$group-"* ]] || return 1
+        FINDINGS+=("${BASH_REMATCH[1]}"$'\t'"$line")
+      elif [[ "$meta" =~ $re_v ]]; then
+        VERDICTS+=("${BASH_REMATCH[1]} ${#REVIEWS[@]} $CAP_IDX $status ${BASH_REMATCH[2]}"$'\t'"$line")
+      else
+        return 1
+      fi
+      n=$((n + 1))
+    done
+    ((ended)) && [[ -z "$line" ]] || return 1
+  } <"$RUN_DIR/reports/$1" || return 1
+}
+
+load_numbered() { # $1=manual|waives；缺號、讀不到或格式不符 → rc 1
+  local dir="$RUN_DIR/$1" f line rest n=0 count=0
+  local re_m="^finding ((RED|IMPORTANT) (new|existing) ($RE_CRIT)) (main|codex)\$"
+  local re_w="^waive (($RE_ID|crcheck:[a-z:-]+) (existing|user))\$"
+  [[ -e "$dir" ]] || return 0
+  [[ -r "$dir" && -x "$dir" ]] || return 1
+  for f in "$dir"/*; do [[ ! -e "$f" ]] || count=$((count + 1)); done
+  while ((n < count)); do
+    n=$((n + 1))
+    { IFS= read -r line && ! IFS= read -r rest && [[ -z "$rest" ]]; } <"$dir/$n" || return 1
+    [[ "$line" == *$'\t'?* ]] || return 1
+    rest=${line#*$'\t'}; line=${line%%$'\t'*}
+    if [[ "$1" == manual ]]; then
+      [[ "$line" =~ $re_m ]] || return 1
+      FINDINGS+=("m-$n ${BASH_REMATCH[1]}"$'\t'"$rest")
+    else
+      [[ "$line" =~ $re_w ]] || return 1
+      WAIVES+=("${BASH_REMATCH[1]}"$'\t'"$rest")
+    fi
+  done
+}
+
+# 依編號找問題 → FOUND（FINDINGS 的一筆）；沒有 → rc 1
+find_finding() {
+  for FOUND in ${FINDINGS[@]+"${FINDINGS[@]}"}; do [[ "$FOUND" != "$1 "* ]] || return 0; done
+  return 1
+}
+
+# 依編號找忽略紀錄 → WAIVED（"<kind>TAB<理由>"，取最後一筆）；沒有 → rc 1
+find_waive() {
+  local w
+  WAIVED=''
+  for w in ${WAIVES[@]+"${WAIVES[@]}"}; do [[ "$w" != "$1 "* ]] || WAIVED=${w#* }; done
+  [[ -n "$WAIVED" ]]
+}
+
+# reviewer 是否曾在完整送審中審完 $1（空 = 任何路徑）。那次 HEAD 與送審內容相同（沒有變更、或已消失）時 diff 內看不到，不算看過
+reviewer_saw() {
+  local x e round group kind tree old new
+  for x in ${REVIEWS[@]+"${REVIEWS[@]}"}; do
+    [[ "$x" == *' DONE reviewer' ]] || continue
+    read -r round group kind <<<"$x" || return 1
+    find_cap "$round" "$group" || continue
+    read -r round group kind tree <<<"${CAPS[CAP_IDX]}" || return 1
+    [[ "$kind" == full ]] || continue
+    [[ -n "$1" ]] || return 0
+    old='' new=''
+    for e in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
+      [[ "${e#*$'\t'}" == "$1" ]] || continue
+      e=${e%%$'\t'*}
+      case "$e" in
+        "$CAP_IDX head "*) old=${e#"$CAP_IDX head "} ;;
+        "$CAP_IDX tree "*) new=${e#"$CAP_IDX tree "} ;;
+      esac
+    done
+    [[ "$old" == "$new" ]] || return 0
+  done
+  return 1
+}
+
+# 送審 tree（含所有子目錄的 tree 物件）是否都還在；物件可能已被 git 清理
+tree_present() { git ls-tree -r --full-tree "$1" >/dev/null 2>&1; }
+
+# 把呼叫端給的路徑轉成相對 toplevel → NORM；在 repo 外 → rc 1，就是 repo 根 → rc 2 且 NORM 為空。
+# 字面上在 repo 外的，可能是經過別名（symlink），或繞出去再回來：以實際位置再判一次
+norm_path() {
+  local rc=0
+  norm_text "$1" || rc=$?
+  ((rc == 1)) || return "$rc"
+  norm_real "$1"
+}
+
+# 只看字面，不看磁碟；結果同 norm_path
+norm_text() {
+  local rest seg prefix
+  if [[ "$1" == "$TOPLEVEL" ]]; then
+    rest=''
+  elif [[ "$1" == /* ]]; then
+    [[ "$1" == "$TOPLEVEL"/* ]] || return 1
+    rest=${1#"$TOPLEVEL"/}
+  else
+    prefix=$(git rev-parse --show-prefix) || die2 '無法取得目前目錄在 repo 內的位置'
+    rest=$prefix$1
+  fi
+  NORM=''
+  rest=$rest/
+  while [[ -n "$rest" ]]; do
+    seg=${rest%%/*}; rest=${rest#*/}
+    case "$seg" in
+      ''|.) ;;
+      ..) [[ -n "$NORM" ]] || return 1
+          if [[ "$NORM" == */* ]]; then NORM=${NORM%/*}; else NORM=''; fi ;;
+      *) NORM=${NORM:+$NORM/}$seg ;;
+    esac
+  done
+  [[ -n "$NORM" ]] || return 2
+}
+
+# 從 / 逐層走 $1，repo 外的 symlink 展開，走到 repo 根之後的部分只看字面（repo 內的 symlink 不展開，由呼叫端處理）。
+# 最後一層是 symlink 時不展開。不要求檔案存在。結果同 norm_path
+norm_real() {
+  local rest=$1 at='' seg next more rc links=0
+  [[ "$rest" == /* ]] || rest="$PWD/$rest"
+  while [[ -n "$rest" ]]; do
+    seg=${rest%%/*}; more=0
+    if [[ "$rest" == */* ]]; then rest=${rest#*/}; more=1; else rest=''; fi
+    case "$seg" in
+      ''|.) continue ;;
+      ..) at=${at%/*}; continue ;;
+    esac
+    next="$at/$seg"
+    if [[ "$next" -ef "$TOPLEVEL" ]]; then
+      rc=0; norm_text "$TOPLEVEL/$rest" || rc=$?
+      ((rc == 1)) || return "$rc"
+      at=$TOPLEVEL # 又繞出去，繼續走
+    elif ((more)) && [[ -L "$next" ]]; then
+      links=$((links + 1))
+      ((links <= 40)) || return 1 # 循環
+      next=$(readlink "$next") || return 1
+      [[ "$next" != /* ]] || at=''
+      rest="$next/$rest"
+    else
+      at=$next
+    fi
+  done
+  return 1
+}
+
+# 目錄 $1 → NORM（repo 根為空字串）；在 repo 外 → rc 1
+norm_dir() { norm_path "$1" || (($? == 2)); }
+
+# 讀出要提交的變更 → CHANGED[]="<HEAD 內 mode id>|<待提交 mode id>TAB<路徑>"，並驗證 --unreviewed。
+# $1=HEAD；$2..=各個 --unreviewed 的值。結果 SKIP_PATHS[]、OK_LINES[]
+load_changes() {
+  local base=$1 spec path e hit
+  shift
+  CHANGED=() SKIP_PATHS=() OK_LINES=()
+  [[ "$base" != NOHEAD ]] || base=$(empty_tree) || exit 2
+  TMP_RAW=$(make_tmp) || exit 2
+  GIT_INDEX_FILE="$TMP_INDEX" git diff --cached "${RAW_OPTS[@]}" "$base" -- >"${TMP_RAW:?}" \
+    || die2 '讀取待提交變更失敗'
+  while next_raw; do CHANGED+=("$RAW_OLD|$RAW_NEW"$'\t'"$RAW_PATH"); done 3<"$TMP_RAW"
+
+  for spec in "$@"; do
+    [[ "$spec" == ?*=?* ]] || die2 "--unreviewed 格式須為 <路徑>=<理由>: $spec"
+    path=${spec%%=*}
+    norm_path "$path" || die2 "--unreviewed 路徑無效: $path"
+    hit=''
+    for e in ${CHANGED[@]+"${CHANGED[@]}"}; do
+      # 其下有檔就是目錄，即使舊內容有同名的檔（檔改成目錄）；其下的檔都要刪掉時，看它自己是不是檔（目錄改成檔）
+      if [[ "${e#*$'\t'}" == "$NORM"/* ]]; then
+        [[ "${e%%$'\t'*}" == *'|' ]] || { hit='dir'; break; }
+        hit=${hit:-dir}
+      fi
+      [[ "${e#*$'\t'}" != "$NORM" ]] || hit='file'
+    done
+    [[ "$hit" != dir ]] || die2 "--unreviewed 不得是目錄: $path"
+    # 只做字面比對，所以萬用字元樣式不會展開，一律落在這裡
+    [[ "$hit" == file ]] || die2 "--unreviewed 路徑不在提交清單的變更內（不接受萬用字元）: $path"
+    SKIP_PATHS+=("$NORM")
+    OK_LINES+=("UNREVIEWED-OK ${NORM}（${spec#*=}）")
+  done
+}
+
+# 逐一核對 CHANGED：每個路徑只看最大 round 的 full 送審。有任何不符 → rc 1
+check_content() {
+  local e w path pair why rc=0
+  for e in ${CHANGED[@]+"${CHANGED[@]}"}; do
+    path=${e#*$'\t'}; pair=${e%%$'\t'*}
+    for w in ${SKIP_PATHS[@]+"${SKIP_PATHS[@]}"}; do [[ "$w" != "$path" ]] || continue 2; done
+    why=''
+    if [[ -n "$RUN_ERR" ]]; then why=$RUN_ERR; else judge_path "$path" "${pair%|*}" "${pair#*|}"; fi
+    [[ -n "$why" ]] || continue
+    printf 'UNREVIEWED %s（%s）\n' "$path" "$why"; rc=1
+  done
+  return "$rc"
+}
+
+# $1=路徑 $2=現在 HEAD 的內容 $3=要提交的內容；不通過時把原因寫進呼叫端的 why
+judge_path() {
+  local x c best=-1 best_round=-1 round group kind tree sent_head='' sent_tree='' status='' source='' r g s o
+  for x in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
+    [[ "${x#*$'\t'}" == "$1" ]] || continue
+    x=${x%%$'\t'*}
+    c=${x%% *}; x=${x#* }
+    if ((c != best)); then
+      read -r round group kind tree <<<"${CAPS[c]}" || die2 '讀取紀錄失敗'
+      [[ "$kind" == full ]] && ((round > best_round)) || continue
+      best=$c; best_round=$round; sent_head=''; sent_tree=''
+    fi
+    case "$x" in
+      head\ *) sent_head=${x#head } ;;
+      tree\ *) sent_tree=${x#tree } ;;
+      gone) ;; # 兩邊都沒有內容：又建立同名檔就與這次不同
+    esac
+  done
+  if ((best < 0)); then why='沒有完整送審過'; return 0; fi
+
+  read -r round group kind tree <<<"${CAPS[best]}" || die2 '讀取紀錄失敗'
+  for x in ${REVIEWS[@]+"${REVIEWS[@]}"}; do
+    read -r r g s o <<<"$x" || die2 '讀取紀錄失敗'
+    if [[ "$r" == "$round" && "$g" == "$group" ]]; then status=$s; source=$o; fi
+  done
+  if [[ "$status" != DONE ]]; then why="第 $round 輪 $group 組未審完"
+  elif [[ "$RUN_POLICY" == strict && "$source" != reviewer ]]; then why="第 $round 輪 $group 組是主控自審，strict 不採計"
+  elif [[ "$sent_head" != "$2" ]]; then why="送審後 HEAD 內的內容已變動"
+  elif [[ "$sent_tree" != "$3" ]]; then why="與第 $round 輪 $group 組送審的內容不同"
+  elif ! tree_present "$tree"; then why="第 $round 輪 $group 組的送審 tree 物件已遺失"
+  elif [[ "$source" == self ]]; then
+    OK_LINES+=("主控自審 $1（第 $round 輪 $group 組）")
+    reviewer_saw "$1" || OK_LINES+=("SELF-NEW $1")
+  fi
+}
+
+# $1（相對 toplevel）在要提交的 index 內的內容 → CONTENT（"<mode> <id>"，不存在為空字串）
+load_content() {
+  local none
+  CONTENT=''
+  none=$(empty_tree) || exit 2
+  # git add -N 只登記檔名、不進 commit，要當成不存在
+  GIT_INDEX_FILE="$TMP_INDEX" git diff-index --cached --ita-invisible-in-index "${RAW_OPTS[@]}" "$none" -- ":(top,literal)$1" \
+    >"${TMP_RAW:?}" || die2 '讀取待提交內容失敗'
+  while next_raw; do [[ "$RAW_PATH" != "$1" ]] || CONTENT=$RAW_NEW; done 3<"$TMP_RAW"
+}
+
+# 認可當時不存在的檔 $1，內容可能在別處：它現在是目錄 → 其下的檔在送審 tree $2 與要提交的內容須相同；
+# 任一層上層在任一邊是 symlink 或 submodule → 不解析指到哪裡，兩個 tree 須整個相同（--unreviewed 的檔除外）。不符 → rc 1
+same_around() {
+  local up=$1 was s whole=0 spec=":(top,literal)$1"
+  while [[ "$up" == */* ]]; do
+    up=${up%/*}
+    was=$(git --literal-pathspecs ls-tree --full-tree "$2" -- "$up") || die2 "讀取 tree 失敗: $2"
+    load_content "$up"
+    case "$was|$CONTENT" in 160000\ *|120000\ *|*'|160000 '*|*'|120000 '*) whole=1; break ;; esac
+  done
+  ((!whole)) || spec=':(top)'
+  GIT_INDEX_FILE="$TMP_INDEX" git diff-index --cached --ita-invisible-in-index "${RAW_OPTS[@]}" "$2" -- "$spec" \
+    >"${TMP_RAW:?}" || die2 "讀取 tree 失敗: $2"
+  while next_raw; do
+    # 只略過明列放行的那個檔；放行的若是 $1 的上層（連結、submodule 本身）仍要比，否則這筆問題等於沒核對
+    for s in ${SKIP_PATHS[@]+"${SKIP_PATHS[@]}"}; do
+      ((whole)) && [[ "$RAW_PATH" == "$s" && "$1" != "$s"/* ]] && continue 2
+    done
+    ((!whole)) || printf 'crgate: %s: 依據的檔上層是連結或 submodule：須把本次全部變更放在同一組重新認可\n' "$1" >&2
+    return 1
+  done 3<"$TMP_RAW"
+}
+
+# 問題 $1 是否已解決：取最大 round 的 full 送審中對它的 review=，須為 accept，且依據的每個檔都等於要提交的內容。
+# 已解決時 ACCEPTED_BY=<reviewer|self>
+is_accepted() {
+  local v e id order c status verdict path round group kind tree best=-1 best_round=-1 files=() sent ok=0
+  for v in ${VERDICTS[@]+"${VERDICTS[@]}"}; do
+    [[ "$v" == "$1 "* ]] || continue
+    path=${v#*$'\t'}
+    read -r id order c status verdict <<<"${v%%$'\t'*}" || die2 '讀取紀錄失敗'
+    read -r round group kind tree <<<"${CAPS[c]}" || die2 '讀取紀錄失敗'
+    [[ "$kind" == full ]] || continue
+    [[ "$status" == DONE || "$verdict" == reject ]] || continue # 沒審完的報告，認可不採計
+    if ((order != best)); then
+      # VERDICTS 依記錄先後排列，所以同一輪內後記的蓋過先記的
+      ((round >= best_round)) || continue
+      best=$order; best_round=$round; files=()
+      if [[ "$verdict" == accept ]] && tree_present "$tree"; then ok=1; else ok=0; fi
+    fi
+    files+=("$c $path")
+  done
+  ((ok)) || return 1
+  for v in "${files[@]}"; do
+    c=${v%% *}; path=${v#* }; sent=''
+    for e in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
+      if [[ "$e" == "$c tree "* && "${e#*$'\t'}" == "$path" ]]; then sent=${e%%$'\t'*}; sent=${sent#"$c tree "}; fi
+    done
+    load_content "$path"
+    [[ "$CONTENT" == "$sent" ]] || return 1
+    [[ -n "$sent" ]] || same_around "$path" "${CAPS[c]##* }" || return 1
+  done
+  ACCEPTED_BY=${REVIEWS[best]##* }
+}
+
+# 全 run 的必修項與報告檔。有任何不符 → rc 1
+check_findings() {
+  local f id level rest path now rc=0
+  if [[ -n "$RUN_ERR" ]]; then printf 'crgate: %s\n' "$RUN_ERR" >&2; return 1; fi
+  for f in ${REPORTS[@]+"${REPORTS[@]}"}; do
+    path=${f#*$'\t'}
+    now=$({ sha256 <"$path"; } 2>/dev/null) || now=''
+    [[ "$now" != "${f%%$'\t'*}" ]] || continue
+    printf 'REPORT-CHANGED %s\n' "$path"; rc=1
+  done
+  for f in ${FINDINGS[@]+"${FINDINGS[@]}"}; do
+    read -r id level rest <<<"${f%%$'\t'*}" || die2 '讀取紀錄失敗'
+    [[ "$level" == RED || "$level" == IMPORTANT ]] || continue
+    if find_waive "$id"; then
+      OK_LINES+=("WAIVED $id ${f#*$'\t'}（${WAIVED%%$'\t'*}：${WAIVED#*$'\t'}）")
+    elif ! is_accepted "$id"; then
+      printf 'UNRESOLVED %s %s\n' "$id" "${f#*$'\t'}"; rc=1
+    elif [[ "$ACCEPTED_BY" == self ]]; then
+      OK_LINES+=("主控自審認可 $id ${f#*$'\t'}")
+    fi
+  done
+  return "$rc"
+}
+
+# 本檔所在目錄的上一層（解開 symlink；macOS 的 readlink 不一定有 -f）
+repo_of_self() {
+  local f=${BASH_SOURCE[0]} t
+  while [[ -L "$f" ]]; do
+    t=$(readlink "$f") || return 1
+    if [[ "$t" == /* ]]; then f=$t; else f="$(dirname "$f")/$t"; fi
+  done
+  (CDPATH='' cd "$(dirname "$f")/.." && pwd)
+}
+
+# 在 repo 根目錄執行 crcheck；$@ = @<路徑>...
+run_crcheck() {
+  local base
+  if [[ -n "${CRGATE_CRCHECK:-}" ]]; then
+    (cd "$TOPLEVEL" && "$CRGATE_CRCHECK" "$@") </dev/null
+    return
+  fi
+  base=$(repo_of_self) || return 99
+  # shellcheck disable=SC2016 # 交給 zsh 展開
+  (cd "$TOPLEVEL" && zsh -f -c '
+    _ensure_brew_pkg() { command -v "$1" >/dev/null 2>&1 } # 只看有沒有裝，不在這裡安裝
+    snapshot_restore_helpers() { :; }
+    source "$1" || exit 99
+    if [[ -e "$2" || -L "$2" ]]; then # 失效的連結也算有自訂檢查，不可當成沒有
+      # 多給一個參數：自訂檔內的 shift 或 set 才不會改到這裡的檔案清單
+      source "$2" "$2" && (( $+functions[_crcheck_project] )) || {
+        print -ru2 -- "crgate: 自訂檢查載入失敗（語法錯、最後一個指令失敗，或沒有定義 _crcheck_project）: $2"
+        exit 98
+      }
+    fi
+    shift 2; crcheck "$@"' _ "$base/claude_start.d/06-crcheck.zsh" "$base/claude_start.d/06-crcheck-project.zsh" "$@") </dev/null
+}
+
+# 機械前檢。逐檔指名（目錄範圍下 crcheck 不看未追蹤檔的內容）。有未 waive 的 FAIL、跑不起來或輸出對不上 → rc 1
+check_mechanical() {
+  local e gone out line last='' crc=0 rc=0 want=0 args=() blocks=() lines=() i warns=()
+  local re_warn='^\[[a-z:-]+\].* \.* ⚠ WARN( — .*)?$'
+  # 該查卻沒查（缺工具、不准執行）要讓使用者知道，否則會以為檢查通過；不適用的項目寫成 Skipped (<原因>)，不收以免洗版
+  local re_unchecked='^\[[a-z:-]+\].* \.* Skipped — 未檢查：.*$'
+  local re_fail='^\[([a-z:-]+)\].* \.* ❌ FAIL( — .*)?$' re_end='^═══ ([0-9]+) FAIL / [0-9]+ WARN / fast-path: (YES|NO) ═══$'
+  for e in ${CHANGED[@]+"${CHANGED[@]}"}; do
+    gone=0
+    [[ "${e%%$'\t'*}" != *'|' ]] || gone=1 # 待提交內容為空：刪除、或改名的舊路徑
+    e=${e#*$'\t'}
+    # 查不了的檔名若是要刪除，沒有新內容可查，略過
+    if ((gone)) && [[ "$e" == :* || "$e" == *[\"\\[:cntrl:]]* ]]; then continue; fi
+    if [[ "$e" == :* ]]; then # crcheck 會把開頭的冒號當成 pathspec 語法而查不到這個檔，卻不算 FAIL
+      printf 'MECHANICAL crcheck（無法檢查冒號開頭的檔名: %s）\n' "$e"
+      return 1
+    fi
+    if [[ "$e" == *[\"\\[:cntrl:]]* ]]; then # git 會把這些檔名加引號跳脫，crcheck 拿到的不是真正的檔名
+      printf 'MECHANICAL crcheck（無法檢查含雙引號、反斜線或控制字元的檔名: %s）\n' "$e"
+      return 1
+    fi
+    args+=("@$e")
+  done
+  ((${#args[@]})) || return 0 # 沒有變更可查；不帶範圍的 crcheck 會改查整個工作樹
+  out=$(run_crcheck "${args[@]}") || crc=$?
+  # 逐位元組比對：UTF-8 語系下 .* 不匹配不合法的位元組，舊編碼檔名的行會無聲消失。放在 crcheck 之後，以免改到它的語系
+  local LC_ALL=C
+  while IFS= read -r line; do
+    last=$line
+    if [[ "$line" =~ $re_fail ]]; then blocks+=("${BASH_REMATCH[1]}"); lines+=("$line")
+    elif [[ "$line" =~ $re_warn || "$line" =~ $re_unchecked ]]; then warns+=("MECHANICAL-WARN $line"); fi # ↳ 說明行會帶出命中的內容，不收
+  done <<<"$out"
+  if [[ $'\n'"$out" == *$'\n[scope]'*' ⚠ WARN — 沒有任何變更檔，等於沒檢查'* ]]; then crc=沒查到變更; last=''; fi
+  if [[ "$last" =~ $re_end ]]; then want=${BASH_REMATCH[1]}; else want=-1; fi
+  # 末行的 FAIL 數、實際 FAIL 行數與 rc 必須互相吻合，否則不知道漏看了什麼
+  if ((want != ${#blocks[@]})) || [[ "$crc" != "$((want > 0))" ]]; then
+    printf 'MECHANICAL crcheck（跑不起來或輸出無法解析，rc=%s）\n' "$crc"
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+  # 放行時也要讓使用者看到：這些項目 crcheck 沒有擋，要人工判讀
+  OK_LINES+=(${warns[@]+"${warns[@]}"})
+  [[ -z "${CRGATE_CRCHECK:-}" ]] || OK_LINES+=("CRCHECK-OVERRIDE $CRGATE_CRCHECK")
+  for ((i = 0; i < ${#blocks[@]}; i++)); do
+    if find_waive "crcheck:${blocks[i]}"; then
+      OK_LINES+=("WAIVED crcheck:${blocks[i]}（${WAIVED%%$'\t'*}：${WAIVED#*$'\t'}）${lines[i]}")
+    else
+      printf 'MECHANICAL %s\n' "${blocks[i]}"
+      printf '%s\n' "${lines[i]}" >&2
+      rc=1
+    fi
+  done
+  return "$rc"
+}
+
+# 送審用的 git diff-tree。參數全部寫死，不受使用者 git 設定與環境變數影響
+fixed_diff() {
+  (
+    unset GIT_DIFF_OPTS
+    git -c core.quotePath=false -c core.attributesFile=/dev/null -c diff.suppressBlankEmpty=false \
+      diff-tree -r --no-ext-diff --no-textconv --no-renames --no-color --no-relative \
+      --src-prefix=a/ --dst-prefix=b/ --full-index --unified=3 --inter-hunk-context=0 \
+      --diff-algorithm=myers --indent-heuristic --submodule=short --ignore-submodules=none -O/dev/null "$@"
+  )
+}
+
+# $1（tree）內的 $2 是哪種內容 → KIND：none（不存在）/ nul（含 NUL，真正的二進位）/ text（其餘，含 submodule）
+load_kind() {
+  local e n
+  KIND=none
+  e=$(git --literal-pathspecs ls-tree --full-tree "$1" -- "$2") || die2 "讀取 tree 失敗: $1"
+  [[ -n "$e" ]] || return 0
+  KIND=text
+  [[ "$e" =~ ^[0-7]+\ blob\ ([0-9a-f]+) ]] || return 0
+  n=$(git cat-file blob "${BASH_REMATCH[1]}" | LC_ALL=C tr -dc '\000' | wc -c) || die2 "讀取內容失敗: $2"
+  ((n == 0)) || KIND=nul
+}
+
+# git 只肯印「Binary files differ」的檔分三類：$1、$2 = tree；$3.. = pathspec。會用到 TMP_RAW
+#   BINARIES[]  新版（刪除時為舊版）含 NUL：真正的二進位，看不到內容
+#   FRESH[]     新版是文字、舊版含 NUL：改以空內容為基準，才看得到新版全文
+#   AS_TEXT[]   兩邊都是文字，只是 repo 的 gitattributes（-diff、binary）標為二進位：改以 --text 輸出
+split_binary() {
+  local from=$1 to=$2 line
+  shift 2
+  BINARIES=() FRESH=() AS_TEXT=()
+  fixed_diff --numstat -z "$from" "$to" -- "$@" >"${TMP_RAW:?}" || return 1
+  while IFS= read -r -d '' line; do
+    [[ "$line" == $'-\t-\t'* ]] || continue
+    line=${line#$'-\t-\t'}
+    load_kind "$to" "$line"
+    if [[ "$KIND" == nul ]]; then BINARIES+=("$line"); continue; fi
+    if [[ "$KIND" == none ]]; then
+      load_kind "$from" "$line"
+      if [[ "$KIND" == nul ]]; then BINARIES+=("$line"); else AS_TEXT+=("$line"); fi
+      continue
+    fi
+    load_kind "$from" "$line"
+    if [[ "$KIND" == nul ]]; then FRESH+=("$line"); else AS_TEXT+=("$line"); fi
+  done <"$TMP_RAW"
+}
+
+# 產生送審 diff：$1、$2 = tree；$3.. = pathspec。會用到 TMP_RAW；BINARIES[] 留給呼叫端印出
+review_diff() {
+  local from=$1 to=$2 f rest=() fresh=() as_text=()
+  shift 2
+  split_binary "$from" "$to" "$@" || return 1
+  for f in ${FRESH[@]+"${FRESH[@]}"}; do rest+=(":(top,exclude,literal)$f"); fresh+=(":(top,literal)$f"); done
+  for f in ${AS_TEXT[@]+"${AS_TEXT[@]}"}; do rest+=(":(top,exclude,literal)$f"); as_text+=(":(top,literal)$f"); done
+  fixed_diff -p "$from" "$to" -- "$@" ${rest[@]+"${rest[@]}"} || return 1
+  ((${#as_text[@]} == 0)) || fixed_diff -p --text "$from" "$to" -- "${as_text[@]}" || return 1
+  ((${#fresh[@]} == 0)) || fixed_diff -p --text "$EMPTY_TREE" "$to" -- "${fresh[@]}"
+}
+
+# 每個路徑一行、行首加上 $1；沒有路徑就不印
+mark_lines() {
+  local mark=$1
+  shift
+  (($# == 0)) || printf "$mark%s\n" "$@"
+}
+
+# 標準輸入為 mark_lines 的輸出，s = 集合、c = 候選：印出在集合內（$1=in）或不在集合內（$1=out）的候選，去重、維持原順序。
+# 用 awk 而不用 bash 迴圈逐一比對：以目錄送審時路徑成千上萬，兩層迴圈的時間隨檔數平方成長（bash 3.2 沒有關聯陣列）
+pick_lines() {
+  LC_ALL=C awk -v want="$1" '{ p = substr($0, 2) } /^s/ { set[p]; next }
+    ((p in set) == (want == "in")) && !(p in seen) { seen[p]; print p }'
+}
+
+# $@ 有任何一個已由同一輪另一組送審 → rc 2，指出第一個
+reject_same_round() {
+  local hit
+  ((${#SAME_ROUND[@]} && $#)) || return 0
+  hit=$({ mark_lines s "${SAME_ROUND[@]}"; mark_lines c "$@"; } | pick_lines in) || die2 '比對路徑失敗'
+  [[ -z "$hit" ]] || die2 "同一輪已有另一組送審此路徑: ${hit%%$'\n'*}"
+}
+
+# 把 $1（tree）內屬於 $3.. 的每個路徑寫進 TMP_REC，行首為 $2；檢查同輪重疊；累加 REC_PATHS
+record_side() {
+  local tree=$1 side=$2
+  shift 2
+  git diff-tree -r "${RAW_OPTS[@]}" "$EMPTY_TREE" "$tree" -- "$@" >"${TMP_RAW:?}" || die2 "讀取 tree 失敗: $tree"
+  while next_raw; do
+    printf '%s %s\t%s\n' "$side" "$RAW_NEW" "$RAW_PATH" >>"${TMP_REC:?}" || die2 '寫入紀錄失敗'
+    REC_PATHS+=("$RAW_PATH")
+  done 3<"$TMP_RAW"
+  reject_same_round ${REC_PATHS[@]+"${REC_PATHS[@]}"}
+}
+
+# 同一 run 先前送審過、或曾是已登記問題位置的路徑 → KNOWN[]（相對 toplevel，可能重複）。須在 load_run 之後
+load_known() {
+  local x
+  KNOWN=()
+  for x in ${ENTRIES[@]+"${ENTRIES[@]}"}; do KNOWN+=("${x#*$'\t'}"); done
+  for x in ${FINDINGS[@]+"${FINDINGS[@]}"}; do x=${x#*$'\t'}; KNOWN+=("${x%:*}"); done
+}
+
+is_known() {
+  local x
+  for x in ${KNOWN[@]+"${KNOWN[@]}"}; do [[ "$x" != "$1" ]] || return 0; done
+  return 1
+}
+
+# 問題位置 $1（相對 toplevel）日後是否可能送審、認可；不行 → rc 1，原因放 LOC_WHY。須在 load_known 之後
+check_loc() {
+  local e
+  # 送審過這個檔（含刪除）：認可綁得到內容，不必管上層現在是什麼。只記為已消失的不算
+  for e in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
+    [[ "${e#*$'\t'}" != "$1" || "${e#* }" == gone* ]] || return 0
+  done
+  check_nested "$1" || return 1
+  ! is_known "$1" || return 0
+  # 只比對路徑本身：submodule 在磁碟上是目錄，但在 index / HEAD 是單一項目
+  ! git rev-parse -q --verify ":0:$1" >/dev/null 2>&1 || return 0
+  e=$(git --literal-pathspecs ls-tree --full-tree HEAD -- "$1" 2>/dev/null) || e=''
+  [[ -z "$e" || "$e" == '040000 '* ]] || return 0
+  check_parents "$1" || return 1
+  if is_dir "$TOPLEVEL/$1" && ! is_nested "$1"; then
+    LOC_WHY='是目錄，須指到檔案'
+  elif [[ -e "$TOPLEVEL/$1" || -L "$TOPLEVEL/$1" ]]; then
+    check_case "$1" && return 0
+  elif [[ -n "$e" ]]; then
+    LOC_WHY='是目錄，須指到檔案'
+  else
+    LOC_WHY='HEAD、index、工作樹與先前紀錄都沒有這個檔'
+  fi
+  return 1
+}
+
+# 目錄 $1（相對 toplevel）是否為還沒 stage 的巢狀 repo：只認 git 自己把整個目錄列成一項。.git 無效、或其下的檔已被追蹤時，git 仍逐檔送審。
+# 是 → NESTED 為 git 內的寫法（不分大小寫的檔案系統上可能與 $1 不同）
+is_nested() {
+  local q
+  while IFS= read -r -d '' q; do
+    [[ "$q" == */ && "$TOPLEVEL/$q" -ef "$TOPLEVEL/$1" ]] || continue
+    NESTED=${q%/}
+    return 0
+  done < <(git ls-files --others -z --full-name -- ":(top,icase,literal)$1")
+  return 1
+}
+
+# $1（相對 toplevel）的某層上層目錄是 submodule 或巢狀 repo → rc 1，LOC_WHY 指出最上層的那個：git 不會以 $1 這種路徑送審。
+# 磁碟上含 .git，或在 index、HEAD、先前紀錄內是 mode 160000 都算；現在是 symlink 的那層不算，由 check_parents 處理
+check_nested() {
+  local up=$1 top='' disk m
+  [[ "$up" == */* ]] || return 0
+  while [[ "$up" == */* ]]; do
+    up=${up%/*}
+    if [[ -L "$TOPLEVEL/$up" ]]; then top='' # 剛才找到的都在 symlink 背後
+    elif [[ -e "$TOPLEVEL/$up/.git" || -L "$TOPLEVEL/$up/.git" ]]; then top=$up; fi
+  done
+  disk=$top
+  load_subs
+  while IFS= read -r m; do
+    [[ -n "$m" && "${1:${#m}:1}" == / && ! -L "$TOPLEVEL/$m" ]] || continue
+    # 後半：不分大小寫的檔案系統上，寫法不同但是同一個目錄
+    [[ "$1" == "$m"/* || "$TOPLEVEL/${1:0:${#m}}" -ef "$TOPLEVEL/$m" ]] || continue
+    if [[ -z "$top" ]] || ((${#m} <= ${#top})); then top=$m; disk=''; fi
+  done <<<"$SUBS"
+  [[ -n "$top" ]] || return 0
+  if [[ -z "$disk" ]]; then LOC_WHY="在 submodule 內，須寫 $top"
+  elif is_nested "$top"; then LOC_WHY="在 submodule 內，須寫 $NESTED"
+  elif is_dir "$TOPLEVEL/$1" && ! is_nested "$1"; then LOC_WHY='是目錄，須指到檔案'
+  # 這時寫 $top 會綁不到內容
+  else LOC_WHY="$top 含 .git，git 卻仍逐檔送審，須先移走 $top/.git 再寫 $1"; fi
+  return 1
+}
+
+# index、HEAD、先前紀錄內的 submodule → SUBS（一行一個，相對 toplevel）；同一次執行只讀一次
+load_subs() {
+  local e
+  [[ -z "$SUBS_READY" ]] || return 0
+  SUBS_READY=1
+  SUBS=$({ git ls-files -s -z --full-name -- ':(top)' \
+    && { git ls-tree -r -z --full-tree HEAD 2>/dev/null || :; }; } | tr '\0' '\n' | sed -n $'s/^160000 [^\t]*\t//p') || die2 '讀取 index 失敗'
+  for e in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
+    case "$e" in *' head 160000 '*$'\t'*|*' tree 160000 '*$'\t'*) SUBS="$SUBS"$'\n'"${e#*$'\t'}" ;; esac
+  done
+}
+
+# $1 的上層目錄是 symlink → rc 1，LOC_WHY 指出該寫的路徑：git 不會以 $1 這種路徑送審
+check_parents() {
+  local path=$1 up=$1 link='' top real
+  while [[ "$up" == */* ]]; do
+    up=${up%/*}
+    [[ ! -L "$TOPLEVEL/$up" ]] || link=$up # 留下最上層的那個
+  done
+  [[ -n "$link" ]] || return 0
+  path=$link # 實際位置不在 repo 內或不存在時，git 只看得到 symlink 本身
+  if real=$(CDPATH='' cd -P -- "$TOPLEVEL/${1%/*}" 2>/dev/null && pwd -P) && top=$(CDPATH='' cd -P -- "$TOPLEVEL" && pwd -P); then
+    case "$real/" in "$top"/*) real="$real/${1##*/}"; path=${real#"$top"/} ;; esac
+  fi
+  check_loc "$path" || return 1 # 該寫的路徑本身也要能用，否則照寫仍會被退回
+  LOC_WHY="上層目錄 $link 是 symlink，須寫 $path"
+  return 1
+}
+
+# 不分大小寫的檔案系統：$1 在磁碟上找得到，但 git 認得的是另一種大小寫 → rc 1，LOC_WHY 指出正確寫法
+check_case() {
+  local q hits hit=''
+  hits=$({ git ls-files --cached --others -z --full-name -- ":(top,icase,literal)$1" \
+    && { git ls-files --with-tree=HEAD -z --full-name -- ":(top,icase,literal)$1" 2>/dev/null || :; }; } | tr '\0' '\n') || die2 '讀取 index 失敗'
+  while IFS= read -r q; do
+    q=${q%/} # 巢狀 repo 會列成結尾帶 / 的目錄
+    [[ "$q" != "$1" ]] || return 0 # 檔案系統分大小寫時，兩種寫法是不同的檔，各自列得出來
+    ((${#q} != ${#1})) || hit=${hit:-$q} # 較長的是同名目錄下的檔
+  done <<<"$hits"
+  [[ -n "$hit" ]] || return 0 # git 完全不列的檔（巢狀 repo 內、.git 內）
+  LOC_WHY="git 內的大小寫不同，須寫 $hit"
+  return 1
+}
+
+# capture 的參數 $1 → NORM；寫法只可能指目錄（結尾是 / 或 . 或 ..）或在 repo 外 → 空字串
+file_norm() {
+  case "/$1" in
+    */|*/.|*/..) NORM='' ;;
+    *) norm_path "$1" || NORM='' ;;
+  esac
+}
+
+is_dir() { [[ -d "$1" && ! -L "$1" ]]; }
+
+# 從 $@ 挑出要交給 git add 的路徑 → LIVE；先前送審過或登記過問題、現在 git 列不出來的（已刪除、被 ignore，含整個目錄），git add 只會報錯，留給 record_gone 判定
+pick_live() {
+  local f hit
+  LIVE=()
+  for f in "$@"; do
+    if is_dir "$f"; then norm_dir "$f" || NORM=''; else file_norm "$f"; fi
+    if is_known "$NORM"; then
+      hit=$(git ls-files --cached --others --exclude-standard -- ":(top,literal)$NORM") || die2 '讀取 index 失敗'
+      [[ -n "$hit" ]] || continue
+    fi
+    LIVE+=("$f")
+  done
+}
+
+# 把 $@ 記為已消失；同一路徑只記一次
+add_gone() {
+  local p new
+  reject_same_round "$@"
+  new=$({ mark_lines s ${GONE[@]+"${GONE[@]}"}; mark_lines c "$@"; } | pick_lines out) || die2 '比對路徑失敗'
+  [[ -n "$new" ]] || return 0
+  while IFS= read -r p; do
+    printf 'gone\t%s\n' "$p" >>"${TMP_REC:?}" || die2 '寫入紀錄失敗'
+    GONE+=("$p")
+  done <<<"$new"
+}
+
+# $1=HEAD tree $2=送審 tree $3..=給的路徑：兩邊都沒有的路徑，在 KNOWN 內就記為已消失 → GONE[]，否則 rc 2。須在兩次 record_side 之後
+# 給的是目錄 → 目錄本身（原為檔案）與其下在 KNOWN 內、現在兩邊都沒有的檔
+record_gone() {
+  local head_tree=$1 tree=$2 f p t hit lost='' lost_ready='' under
+  shift 2
+  GONE=()
+  for f in "$@"; do
+    # 後半：給的是 repo 外、指向 repo 根的 symlink
+    if is_dir "$f" || { [[ "$f" -ef "$TOPLEVEL" ]] && ! norm_path "$f"; }; then
+      norm_dir "$f" || continue
+      if [[ -z "$lost_ready" ]]; then # KNOWN 內、現在兩邊都沒有的檔；與給的是哪個目錄無關，只算一次
+        lost=$({ mark_lines s ${REC_PATHS[@]+"${REC_PATHS[@]}"}; mark_lines c ${KNOWN[@]+"${KNOWN[@]}"}; } | pick_lines out) || die2 '比對路徑失敗'
+        lost_ready=1
+      fi
+      under=()
+      while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        [[ -z "$NORM" || "$p" == "$NORM" || "$p" == "$NORM"/* ]] || continue
+        under+=("$p")
+      done <<<"$lost"
+      ((${#under[@]} == 0)) || add_gone "${under[@]}"
+      continue
+    fi
+    file_norm "$f"
+    for p in ${REC_PATHS[@]+"${REC_PATHS[@]}"}; do
+      [[ "$p" != "$NORM" && "$p" != "$NORM"/* ]] || continue 2
+    done
+    # 字面比不到時再由 git 判一次：絕對路徑經過 symlink、macOS 的檔名正規化，只有 git 認得是同一個檔
+    for t in "$head_tree" "$tree"; do
+      hit=$(git diff-tree -r --name-only --no-relative --ignore-submodules=none "$EMPTY_TREE" "$t" -- ":(literal)$f") || die2 "讀取 tree 失敗: $t"
+      [[ -z "$hit" ]] || continue 2
+    done
+    is_known "$NORM" || die2 "路徑在 HEAD 與待提交內容都不存在，沒有登記過問題，且同一 run 從未送審過: $f"
+    add_gone "$NORM"
+  done
+}
+
+cmd_capture() {
+  local run='' round='' group='' policy='' staged=0 from='' out='' files=()
+  while (($#)); do
+    case "$1" in
+      --staged) staged=1; shift; continue ;;
+      --) shift; files=(${1+"$@"}); break ;;
+      --run|--round|--group|--policy|--delta-from|--out) (($# >= 2)) || die2 "$1 需要參數" ;;
+      *) die2 "capture 未知參數: $1" ;;
+    esac
+    case "$1" in
+      --run) run=$2 ;;
+      --round) round=$2 ;;
+      --group) group=$2 ;;
+      --policy) policy=$2 ;;
+      --delta-from) from=$2; [[ -n "$from" ]] || die2 '--delta-from 需要輪次' ;;
+      --out) out=$2 ;;
+    esac
+    shift 2
+  done
+  require_run_id "$run"
+  [[ "$round" =~ ^[1-9][0-9]{0,8}$ ]] || die2 "--round 須為正整數: $round"
+  [[ "$group" =~ ^[A-Za-z0-9_-]+$ ]] || die2 "--group 只收英數、底線、連字號: $group"
+  [[ "$policy" == strict || "$policy" == basic ]] || die2 "--policy 須為 strict 或 basic: $policy"
+  [[ -n "$out" ]] || die2 '缺少 --out'
+  [[ "$out" == /* ]] || out="$PWD/$out"
+  [[ "$out" != *$'\n'* ]] || die2 '--out 路徑含換行，不支援'
+  ((${#files[@]} >= 1)) || die2 'capture 需要在 -- 之後列出至少一個路徑'
+
+  local f specs=()
+  for f in "${files[@]}"; do
+    [[ -n "$f" ]] || die2 '路徑不得為空字串'
+    [[ "$f" != *$'\n'* ]] || die2 '檔名含換行，不支援'
+    specs+=(":(literal)$f")
+  done
+  require_repo
+  [[ "$TOPLEVEL" != *$'\n'* ]] || die2 'repo 路徑含換行，不支援'
+  require_pathspecs "${specs[@]}"
+
+  load_run "$run"
+  [[ -z "$RUN_ERR" ]] || die2 "${RUN_ERR}，拒絕追加"
+  [[ -z "$RUN_POLICY" || "$RUN_POLICY" == "$policy" ]] || die2 "同一 run 的 policy 不得變更（原為 ${RUN_POLICY}）"
+  load_known
+  local i r g k t base_tree='' kind=full x
+  SAME_ROUND=()
+  for ((i = 0; i < ${#CAPS[@]}; i++)); do
+    read -r r g k t <<<"${CAPS[i]}" || die2 '讀取紀錄失敗'
+    if [[ "$g" == "$group" && "$r" == "$from" ]]; then base_tree=$t; fi
+    [[ "$r" == "$round" ]] || continue
+    [[ "$g" != "$group" ]] || die2 "第 $round 輪 $group 組已送審過"
+    for x in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
+      if [[ "${x%% *}" == "$i" ]]; then SAME_ROUND+=("${x#*$'\t'}"); fi
+    done
+  done
+  if [[ -n "$from" ]]; then
+    kind=delta
+    [[ -n "$base_tree" ]] || die2 "--delta-from: 第 $from 輪沒有 $group 組的送審紀錄"
+  fi
+  [[ ! -e "$out" && ! -L "$out" ]] || die2 "--out 已存在，不覆寫: $out"
+
+  local head head_tree tree sha
+  trap cleanup EXIT
+  EMPTY_TREE=$(empty_tree) || exit 2
+  head=$(head_rev)
+  if [[ "$head" == NOHEAD ]]; then head_tree=$EMPTY_TREE; else head_tree="$head^{tree}"; fi
+  if ((staged)); then
+    tree=$(git write-tree) || die2 'git write-tree 失敗（index 可能有未解衝突）'
+  else
+    pick_live "${files[@]}"
+    simulate_index ${LIVE[@]+"${LIVE[@]}"} >/dev/null # skip-add= 行只對 snap 有意義
+    tree=$(GIT_INDEX_FILE="$TMP_INDEX" git write-tree) || die2 'git write-tree 失敗'
+  fi
+
+  # 送審內容可能取自只有擁有者能讀的檔（如 .env），紀錄與 diff 不得讓別人讀到。
+  # 只限這兩處：整支都設會讓 git 寫出的物件在多人共用的 repo 內別人讀不到
+  (umask 077; mkdir -p "$RUN_DIR/captures") || die2 "無法建立紀錄目錄: $RUN_DIR"
+  TMP_RAW=$(make_tmp) || exit 2
+  TMP_DIFF=$(make_tmp) || exit 2
+  TMP_REC=$(mktemp "$RUN_DIR/tmp.XXXXXX") || die2 'mktemp 失敗' # 與紀錄同一檔案系統，才能 ln
+  review_diff "${base_tree:-$head_tree}" "$tree" "${specs[@]}" >"${TMP_DIFF:?}" || die2 '產生 diff 失敗'
+  sha=$(sha256 <"$TMP_DIFF") || die2 '計算 diff sha256 失敗'
+  printf 'capture %s %s %s %s %s %s\t%s\n' "$round" "$group" "$kind" "$head" "$tree" "$sha" "$out" >"${TMP_REC:?}" \
+    || die2 '寫入紀錄失敗'
+  REC_PATHS=()
+  record_side "$head_tree" head "${specs[@]}"
+  record_side "$tree" tree "${specs[@]}"
+  record_gone "$head_tree" "$tree" "${files[@]}"
+  printf 'end %s\n' "$((${#REC_PATHS[@]} + ${#GONE[@]}))" >>"${TMP_REC:?}" || die2 '寫入紀錄失敗'
+
+  bind_run "$policy"
+  (umask 077; set -C; cat "$TMP_DIFF" >"${out:?}") || die2 "寫入 --out 失敗: $out"
+  ln "$TMP_REC" "${RUN_DIR:?}/captures/r${round:?}-${group:?}" \
+    || { rm -f "${out:?}"; die2 '寫入送審紀錄失敗（可能同時有另一個 capture）'; }
+  printf 'RUN=%s ROUND=%s GROUP=%s DIFF=%s\n' "$run" "$round" "$group" "$sha"
+  if ((${#GONE[@]})); then printf 'GONE %s\n' "${GONE[@]}"; fi
+  if ((${#BINARIES[@]})); then printf 'BINARY %s\n' "${BINARIES[@]}"; fi
+}
+
+# 第一次 capture：把 run 綁定到 repo 與 policy。已被別的行程搶先建立時，改為核對
+bind_run() {
+  local tmp
+  [[ -z "$RUN_POLICY" ]] || return 0
+  tmp=$(mktemp "$RUN_DIR/tmp.XXXXXX") || die2 'mktemp 失敗'
+  printf 'crgate-run v1\npolicy=%s\nrepo=%s\n' "$1" "$TOPLEVEL" >"${tmp:?}" && ln "$tmp" "${RUN_DIR:?}/run" 2>/dev/null || true
+  rm -f "${tmp:?}"
+  load_binding || die2 'run 檔無法建立或損毀'
+  [[ "$RUN_POLICY" == "$1" ]] || die2 "同一 run 的 policy 不得變更（原為 ${RUN_POLICY}）"
+}
+
+# 開一個暫存紀錄檔 TMP_REC（與紀錄同一檔案系統，才能 ln）
+new_rec() { TMP_REC=$(mktemp "$RUN_DIR/tmp.XXXXXX") || die2 'mktemp 失敗'; }
+
+# 把 TMP_REC 放到 $1/ 下第一個沒用過的號碼 → REC_NO
+put_rec() {
+  REC_NO=1
+  mkdir -p "$RUN_DIR/$1" || die2 "無法建立紀錄目錄: $RUN_DIR/$1"
+  while :; do
+    while [[ -e "$RUN_DIR/$1/$REC_NO" ]]; do REC_NO=$((REC_NO + 1)); done
+    ln "$TMP_REC" "${RUN_DIR:?}/${1:?}/${REC_NO:?}" 2>/dev/null && return 0
+    [[ -e "$RUN_DIR/$1/$REC_NO" ]] || die2 '寫入紀錄失敗' # 存在 = 別的行程剛搶走這個號碼，換下一個
+  done
+}
+
+# 解析報告副本 $1；$2=應有的 run= 行 $3=編號前綴。結果 P_STATUS、P_FINDINGS[]（同 FINDINGS）、P_VERDICTS[]="<編號> <accept|reject>TAB<檔>"
+# 報告不可信：只逐行比對格式，任何一行不符即 rc 1
+parse_report() {
+  local line id loc state=before seen=' ' red=0 important=0 general=0 blue=0
+  local re_mark='^[[:space:]]*CRGATE-(REPORT|END)'
+  local re_f="^finding=([1-9][0-9]{0,8})\\|(RED|IMPORTANT|GENERAL|BLUE)\\|(new|existing)\\|($RE_CRIT)\\|(.+):([0-9]+)\$"
+  local re_v="^review=($RE_ID)\\|(accept|reject)\\|(.+)\$"
+  P_STATUS='' P_FINDINGS=() P_VERDICTS=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$state" in
+      before|after)
+        [[ "$line" =~ $re_mark ]] || continue
+        [[ "$state" == before && "$line" == 'CRGATE-REPORT v1' ]] || die1 '報告內的機器區塊不是剛好一個'
+        state=run ;;
+      run)
+        [[ "$line" == "$2" ]] || die1 "run / round / group / diff 與送審紀錄不符: $line"
+        state=status ;;
+      status)
+        case "$line" in status=DONE|status=PARTIAL) P_STATUS=${line#status=} ;; *) die1 "status 行不合格式: $line" ;; esac
+        state=body ;;
+      body)
+        if [[ "$line" =~ $re_f ]]; then
+          id="$3${BASH_REMATCH[1]}"; loc="${BASH_REMATCH[5]}:${BASH_REMATCH[6]}"
+          # 與 diff 內的寫法一致才比得到檔：相對 repo 根、沒有 . / .. / 多餘的斜線
+          [[ "/${BASH_REMATCH[5]}/" != *//* && "/${BASH_REMATCH[5]}/" != */./* && "/${BASH_REMATCH[5]}/" != */../* ]] \
+            || die1 "檔案路徑須相對 repo 根目錄: $line"
+          check_loc "${loc%:*}" || die1 "問題位置無效（${LOC_WHY}）: $line"
+          [[ "$seen" != *" $id "* ]] || die1 "流水號重複: $line"
+          P_FINDINGS+=("$id ${BASH_REMATCH[2]} ${BASH_REMATCH[3]} ${BASH_REMATCH[4]}"$'\t'"$loc")
+          case "${BASH_REMATCH[2]}" in
+            RED) red=$((red + 1)) ;;
+            IMPORTANT) important=$((important + 1)) ;;
+            GENERAL) general=$((general + 1)) ;;
+            BLUE) blue=$((blue + 1)) ;;
+          esac
+          seen="$seen$id "
+          ! find_finding "$id" || die1 "流水號與本輪本組先前的報告重複，請接續編號: $line"
+        elif [[ "$line" =~ $re_v ]]; then
+          P_VERDICTS+=("${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[3]}")
+        elif [[ "$line" == total=* ]]; then
+          [[ "$line" == "total=RED:$red,IMPORTANT:$important,GENERAL:$general,BLUE:$blue" ]] || die1 "total 與實際筆數不符: $line"
+          state=total
+        else
+          die1 "不認得的行: $line"
+        fi ;;
+      total)
+        [[ "$line" == CRGATE-END ]] || die1 "total 之後須為 CRGATE-END: $line"
+        state=after ;;
+    esac
+  done <"$1"
+  [[ "$state" == after ]] || die1 '報告內沒有完整的機器區塊'
+}
+
+# 核對 P_VERDICTS：編號存在、依據的檔在第 $1 筆送審的路徑內且包含問題所在的檔、同一編號不得又認可又退回
+check_verdicts() {
+  local v w id file e hit
+  for v in ${P_VERDICTS[@]+"${P_VERDICTS[@]}"}; do
+    id=${v%% *}; file=${v#*$'\t'}
+    find_finding "$id" || die1 "review 指到不存在的編號: $id"
+    hit=0
+    for e in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
+      if [[ "${e%% *}" == "$1" && "${e#*$'\t'}" == "$file" ]]; then hit=1; break; fi
+    done
+    ((hit)) || die1 "$id 依據的檔不在本組送審路徑內: $file"
+    e=${FOUND#*$'\t'}; e=${e%:*}; hit=0
+    for w in "${P_VERDICTS[@]}"; do
+      [[ "$w" == "$id "* ]] || continue
+      [[ "${w%%$'\t'*}" == "${v%%$'\t'*}" ]] || die1 "$id 又 accept 又 reject"
+      [[ "${w#*$'\t'}" != "$e" ]] || hit=1
+    done
+    ((hit)) || die1 "$id 依據的檔沒有包含問題所在的檔: $e"
+  done
+}
+
+# 第 $1 筆送審中有變更、但 reviewer 從沒審完過的檔
+print_self_new() {
+  local e side path heads=$'\n' trees=$'\n' seen=$'\n'
+  for e in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
+    case "$e" in
+      "$1 head "*) heads="$heads${e#"$1 head "}"$'\n' ;;
+      "$1 tree "*) trees="$trees${e#"$1 tree "}"$'\n' ;;
+    esac
+  done
+  for e in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
+    [[ "$e" == "$1 head "* || "$e" == "$1 tree "* ]] || continue # 已消失的路徑沒有變更
+    e=${e#* }; side=${e%% *}; e=${e#* }; path=${e#*$'\t'}
+    if [[ "$side" == head ]]; then side=$trees; else side=$heads; fi
+    [[ "$side" != *$'\n'"$e"$'\n'* && "$seen" != *$'\n'"$path"$'\n'* ]] || continue # 兩邊相同 = 沒有變更
+    seen="$seen$path"$'\n'
+    reviewer_saw "$path" || printf 'SELF-NEW %s\n' "$path"
+  done
+}
+
+cmd_reviewed() {
+  local run='' round='' group='' report='' self=0 accepts=()
+  while (($#)); do
+    case "$1" in
+      --self) self=1; shift; continue ;;
+      --run|--round|--group|--findings|--accept) (($# >= 2)) || die2 "$1 需要參數" ;;
+      *) die2 "reviewed 未知參數: $1" ;;
+    esac
+    case "$1" in
+      --run) run=$2 ;;
+      --round) round=$2 ;;
+      --group) group=$2 ;;
+      --findings) report=$2; [[ -n "$report" ]] || die2 '--findings 需要報告檔' ;;
+      --accept) accepts+=("$2") ;;
+    esac
+    shift 2
+  done
+  require_run_id "$run"
+  [[ -n "$round" && -n "$group" ]] || die2 'reviewed 需要 --round 與 --group'
+  if ((self)); then
+    [[ -z "$report" ]] || die2 '--self 不得與 --findings 併用'
+  else
+    [[ -n "$report" ]] || die2 'reviewed 需要 --findings 或 --self'
+    ((${#accepts[@]} == 0)) || die2 '--accept 只能與 --self 併用'
+    [[ "$report" == /* ]] || report="$PWD/$report"
+    [[ "$report" != *$'\n'* ]] || die2 '報告路徑含換行，不支援'
+    [[ -f "$report" && -r "$report" ]] || die2 "報告檔不存在或不可讀: $report"
+  fi
+  load_run_for_append "$run"
+
+  local c r g kind tree now sha=- source=self x
+  find_cap "$round" "$group" || die1 "沒有第 ${round} 輪 ${group} 組的送審紀錄"
+  c=$CAP_IDX
+  read -r r g kind tree <<<"${CAPS[c]}" || die2 '讀取紀錄失敗'
+  now=$({ sha256 <"${CAP_OUT[c]}"; } 2>/dev/null) || now=''
+  [[ "$now" == "${CAP_SHA[c]}" ]] || die1 "送審的 diff 檔已變動或讀不到: ${CAP_OUT[c]}"
+
+  if ((self)); then
+    [[ "$RUN_POLICY" == basic ]] || die1 '主控自審只限 policy basic'
+    [[ "$kind" == full ]] || die1 '主控自審只限完整送審，不收 delta'
+    reviewer_saw '' || die1 '同一 run 先前沒有 reviewer 審完過，不得主控自審'
+    P_STATUS=DONE P_FINDINGS=() P_VERDICTS=()
+    for x in ${accepts[@]+"${accepts[@]}"}; do
+      [[ "$x" == ?*=?* ]] || die2 "--accept 格式須為 <完整編號>=<檔>: $x"
+      norm_path "${x#*=}" || die2 "--accept 路徑無效: ${x#*=}"
+      P_VERDICTS+=("${x%%=*} accept"$'\t'"$NORM")
+    done
+    report=-
+  else
+    source=reviewer
+    TMP_RAW=$(make_tmp) || exit 2
+    cat "$report" >"${TMP_RAW:?}" || die2 "讀取報告失敗: $report" # 之後只看副本，雜湊與解析才是同一份內容
+    sha=$(sha256 <"$TMP_RAW") || die2 '計算報告 sha256 失敗'
+    for x in ${REPORTS[@]+"${REPORTS[@]}"}; do
+      [[ "${x%%$'\t'*}" != "$sha" ]] || die1 '同一份報告已用過'
+    done
+    parse_report "$TMP_RAW" "run=$run round=$round group=$group diff=${CAP_SHA[c]}" "r$round-$group-"
+  fi
+  check_verdicts "$c"
+
+  new_rec
+  {
+    printf 'report %s %s %s %s %s\t%s\n' "$round" "$group" "$P_STATUS" "$source" "$sha" "$report" \
+      && for x in ${P_FINDINGS[@]+"${P_FINDINGS[@]}"}; do printf 'finding %s\n' "$x" || exit 2; done \
+      && for x in ${P_VERDICTS[@]+"${P_VERDICTS[@]}"}; do printf 'verdict %s\n' "$x" || exit 2; done \
+      && printf 'end %s\n' "$((${#P_FINDINGS[@]} + ${#P_VERDICTS[@]}))"
+  } >"${TMP_REC:?}" || die2 '寫入紀錄失敗'
+  put_rec reports
+  # 這一行寫成功，上面的檔才生效
+  printf 'review %s %s %s %s\treport=%s\n' "$round" "$group" "$P_STATUS" "$source" "$REC_NO" >>"${RUN_DIR:?}/reviews" \
+    || die2 '寫入審完紀錄失敗'
+
+  printf 'REVIEWED RUN=%s ROUND=%s GROUP=%s STATUS=%s\n' "$run" "$round" "$group" "$P_STATUS"
+  if ((self)); then
+    printf '主控自審 第 %s 輪 %s 組\n' "$round" "$group"
+    print_self_new "$c"
+  fi
+  for x in ${P_FINDINGS[@]+"${P_FINDINGS[@]}"}; do printf 'FINDING %s %s\n' "${x%%$'\t'*}" "${x#*$'\t'}"; done
+}
+
+cmd_add() {
+  local run='' level='' origin='' criterion='' at='' src='' line re="^($RE_CRIT)\$" re_at='^(.+):([0-9]+)$'
+  while (($#)); do
+    case "$1" in
+      --run|--level|--origin|--criterion|--at|--src) (($# >= 2)) || die2 "$1 需要參數" ;;
+      *) die2 "add 未知參數: $1" ;;
+    esac
+    case "$1" in
+      --run) run=$2 ;;
+      --level) level=$2 ;;
+      --origin) origin=$2 ;;
+      --criterion) criterion=$2 ;;
+      --at) at=$2 ;;
+      --src) src=$2 ;;
+    esac
+    shift 2
+  done
+  require_run_id "$run"
+  [[ "$level" == RED || "$level" == IMPORTANT ]] || die2 "--level 須為 RED 或 IMPORTANT: $level"
+  [[ "$origin" == new || "$origin" == existing ]] || die2 "--origin 須為 new 或 existing: $origin"
+  [[ "$criterion" =~ $re ]] || die2 "--criterion 須為 D1–D7 / secret / go / rule / -: $criterion"
+  [[ "$src" == main || "$src" == codex ]] || die2 "--src 須為 main 或 codex: $src"
+  [[ "$at" != *$'\n'* && "$at" =~ $re_at ]] || die2 "--at 格式須為 <檔:行>: $at"
+  at=${BASH_REMATCH[1]}; line=${BASH_REMATCH[2]}
+  load_run_for_append "$run"
+  norm_path "$at" || die2 "--at 路徑無效: $at"
+  check_loc "$NORM" || die1 "問題位置無效（${LOC_WHY}）: $at:$line"
+  new_rec
+  printf 'finding %s %s %s %s\t%s:%s\n' "$level" "$origin" "$criterion" "$src" "$NORM" "$line" >"${TMP_REC:?}" || die2 '寫入紀錄失敗'
+  put_rec manual
+  printf 'FINDING m-%s %s %s %s %s:%s\n' "$REC_NO" "$level" "$origin" "$criterion" "$NORM" "$line"
+}
+
+cmd_waive() {
+  local run='' kind='' id='' reason='' f level origin criterion
+  while (($#)); do
+    case "$1" in
+      --run|--kind|--id|--reason) (($# >= 2)) || die2 "$1 需要參數" ;;
+      *) die2 "waive 未知參數: $1" ;;
+    esac
+    case "$1" in
+      --run) run=$2 ;;
+      --kind) kind=$2 ;;
+      --id) id=$2 ;;
+      --reason) reason=$2 ;;
+    esac
+    shift 2
+  done
+  require_run_id "$run"
+  [[ "$kind" == existing || "$kind" == user ]] || die2 "--kind 須為 existing 或 user: $kind"
+  [[ -n "$id" ]] || die2 '缺少 --id'
+  [[ "$reason" == *[![:space:]]* ]] || die2 '--reason 不得為空'
+  [[ "$reason" != *$'\n'* ]] || die2 '--reason 不得含換行'
+  load_run_for_append "$run"
+  if [[ "$id" == crcheck:* ]]; then
+    # 只列可忽略的：06-crcheck.zsh 其餘會 FAIL 的 secret / project / scope / lang:go 與日後新增的一律不收
+    case "${id#crcheck:}" in
+      syntax|varguard|conflict|laravel|semgrep) ;;
+      *) die1 "此 crcheck 區塊不可忽略: $id" ;;
+    esac
+    [[ "$kind" == user ]] || die1 'crcheck 的 FAIL 只收 --kind user'
+  else
+    find_finding "$id" || die1 "沒有這個編號: $id"
+    read -r f level origin criterion <<<"${FOUND%%$'\t'*}" || die2 '讀取紀錄失敗'
+    case "$criterion" in D3|D7|secret|go|rule) die1 "判準 $criterion 不可忽略: $id" ;; esac
+    [[ "$kind" == user || "$origin" == existing ]] || die1 "--kind existing 只收標 existing 的問題: $id"
+  fi
+  new_rec
+  printf 'waive %s %s\t%s\n' "$id" "$kind" "$reason" >"${TMP_REC:?}" || die2 '寫入紀錄失敗'
+  put_rec waives
+  printf 'WAIVED %s（%s：%s）\n' "$id" "$kind" "$reason"
+}
+
+cmd_snap() {
+  MSG_FILE=""
+  local files=() seen_dd=0 run='' unrev=()
+  while (($#)); do
+    if ((seen_dd)); then files+=("$1"); shift; continue; fi
+    case "$1" in
+      --msg-file) (($# >= 2)) || die2 '--msg-file 需要參數'; MSG_FILE=$2; shift 2 ;;
+      --msg-file=*) MSG_FILE=${1#--msg-file=}; shift ;;
+      --run) (($# >= 2)) || die2 '--run 需要參數'; require_run_id "$2"; run=$2; shift 2 ;;
+      --unreviewed) (($# >= 2)) || die2 '--unreviewed 需要參數'; unrev+=("$2"); shift 2 ;;
+      --) seen_dd=1; shift ;;
+      *) die2 "snap 未知參數: $1" ;;
+    esac
+  done
+  require_repo
+  require_msg
+  ((${#files[@]} >= 1)) || die2 'snap 需要在 -- 之後列出至少一個檔案'
+  [[ -n "$run" ]] || ((${#unrev[@]} == 0)) || die2 '--unreviewed 只能與 --run 併用'
+
+  local rc=0 f tree head msg gate_fp base
+  require_pathspecs "${files[@]}"
+  git diff --cached --quiet || (($? == 1)) || die2 'git diff --cached 失敗'
+  report_outside "${files[@]}" || rc=3
+  report_deleted_on_disk "${files[@]}" || rc=3
+  for f in "${files[@]}"; do report_unlisted_in_dir "$f" "${files[@]}" || rc=3; done
+  if ((rc)); then
+    printf 'crgate: index 有清單外或矛盾的內容，不產生 token\n' >&2
+    return 3
+  fi
+  simulate_index "${files[@]}"
+  # git add 子檔會連帶刪掉同名的上層檔案：以暫存 index 再查一次，清單外的變更不得混入
+  if ! (export GIT_INDEX_FILE="$TMP_INDEX"; report_outside "${files[@]}"); then
+    printf 'crgate: git add 會帶入清單外的變更，不產生 token\n' >&2
+    return 3
+  fi
+  head=$(head_rev)
+  # 必須在 write-tree 之前：write-tree 會把已遺失的同內容 tree 物件補回來，就驗不出遺失
+  if [[ -n "$run" ]]; then
+    load_changes "$head" ${unrev[@]+"${unrev[@]}"}
+    load_run "$run"
+    check_content || rc=4
+    check_findings || rc=4
+    check_mechanical || rc=4
+    if ((rc)); then
+      printf 'crgate: 審查證據不足，不產生 token\n' >&2
+      return 4
+    fi
+  fi
+  tree=$(GIT_INDEX_FILE="$TMP_INDEX" git write-tree) || die2 'git write-tree 失敗'
+  msg=$(sha256 <"$MSG_FILE") || die2 "讀取 message 檔失敗: $MSG_FILE"
+  gate_fp=$(fingerprint "$head" "$tree" "$msg")
+  if [[ -n "$run" ]]; then
+    if [[ "$head" == NOHEAD ]]; then base=$(empty_tree) || exit 2; else base="$head^{tree}"; fi
+    split_binary "$base" "$tree" || die2 '讀取待提交變更失敗'
+    for f in ${BINARIES[@]+"${BINARIES[@]}"}; do OK_LINES+=("BINARY $f"); done
+  fi
+  printf 'CRGATE=%s\n' "$gate_fp"
+  printf 'tree=%s\n' "$tree"
+  if [[ -z "$run" ]]; then
+    printf 'NO-RUN 未核對審查證據\n'
+  elif ((${#OK_LINES[@]})); then
+    printf '%s\n' "${OK_LINES[@]}"
+  fi
+}
+
+cmd_verify() {
+  MSG_FILE=""
+  local gate_fp="" got_fp=0
+  while (($#)); do
+    case "$1" in
+      --msg-file) (($# >= 2)) || die2 '--msg-file 需要參數'; MSG_FILE=$2; shift 2 ;;
+      --msg-file=*) MSG_FILE=${1#--msg-file=}; shift ;;
+      -*) die2 "verify 未知參數: $1" ;;
+      *)
+        ((got_fp == 0)) || die2 "verify 多餘參數: $1"
+        gate_fp=$1; got_fp=1; shift ;;
+    esac
+  done
+  require_repo
+  require_msg
+  [[ -n "$gate_fp" ]] || die2 'verify 需要 token'
+
+  local tree head msg actual
+  tree=$(git write-tree) || die2 'git write-tree 失敗（index 可能有未解衝突）'
+  head=$(head_rev)
+  msg=$(sha256 <"$MSG_FILE") || die2 "讀取 message 檔失敗: $MSG_FILE"
+  actual=$(fingerprint "$head" "$tree" "$msg")
+  if [[ "$actual" == "$gate_fp" ]]; then
+    printf 'CRGATE OK\n'
+    return 0
+  fi
+  printf 'CRGATE MISMATCH: 預覽後 HEAD、待提交內容或 message 已變動，授權作廢\n'
+  printf 'expected=%s actual=%s\n' "$gate_fp" "$actual"
+  return 1
+}
+
+main() {
+  (($# >= 1)) || { usage >&2; exit 2; }
+  local sub=$1; shift
+  case "$sub" in -h|--help) ;; *) require_git ;; esac
+  case "$sub" in
+    -h|--help) usage; exit 0 ;;
+    check) cmd_check "$@" ;;
+    capture) cmd_capture "$@" ;;
+    reviewed) cmd_reviewed "$@" ;;
+    add) cmd_add "$@" ;;
+    waive) cmd_waive "$@" ;;
+    snap) cmd_snap "$@" ;;
+    verify) cmd_verify "$@" ;;
+    *) printf 'crgate: 未知子指令: %s\n' "$sub" >&2; usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"

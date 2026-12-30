@@ -1,5 +1,6 @@
 # 個人設定（放自己的 key 與覆寫，不進版控）
 claude_start.local.sh
+claude_start.d/06-crcheck-project.zsh
 
 # 本機產物：審查報告、誤報清單、查詢報告
 var/

@@ -1,0 +1,464 @@
+#!/usr/bin/env -S python3 -I
+"""fixturecheck — 提示實作新增行字面值與測試檔字面值相同處（僅提示，非判決）。
+
+用法：fixturecheck [--staged] [--tests <路徑>...] [--max N]
+退出碼：0 無命中或 Skipped；1 有命中；2 參數錯或非 git repo；3 執行期錯誤（git 失敗或任何例外）。
+Skipped 代表沒有比對，不等於「檢查過、沒命中」；呼叫端請看輸出是否以 Skipped: 開頭。
+限制：反引號字串、十六進位（0x7a69）、底線分隔（31_337）與帶型別後綴（31337u32）的數字不比對。
+"""
+import argparse
+import os
+import re
+import stat
+import subprocess
+import sys
+
+TEST_DIRS = {"tests", "test", "spec", "__tests__"}
+EXCLUDED = {"true", "false", "null", "none", "nil", "undefined"}
+DASH_COMMENT_EXTS = {".sql", ".lua", ".hs", ".elm", ".ada", ".adb", ".ads", ".vhd", ".vhdl"}
+HASH_COMMENT_EXTS = {".py", ".pyi", ".pyw", ".pyx", ".sh", ".bash", ".zsh", ".rb", ".rake",
+                     ".gemspec", ".pl", ".r", ".tcl", ".cmake", ".dockerfile", ".yaml", ".yml",
+                     ".toml", ".ini", ".conf", ".mk"}
+HASH_COMMENT_NAMES = {"dockerfile", "makefile", "cmakelists.txt"}
+SLASH_COMMENT_EXTS = {".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hxx", ".hh", ".cu", ".cuh",
+                      ".m", ".mm", ".ino", ".cs", ".java", ".kt", ".kts", ".scala", ".groovy",
+                      ".gradle", ".go", ".rs", ".swift", ".js", ".jsx", ".ts", ".tsx", ".mjs",
+                      ".cjs", ".mts", ".cts", ".php", ".dart", ".css", ".scss", ".less", ".proto",
+                      ".sol", ".zig", ".v", ".sv"}
+# 文件與資料檔常含大量編號，命中多半是雜訊；仍會比對，但排在程式檔後面，避免佔滿 --max 的名額
+DOC_EXTS = {".md", ".markdown", ".rst", ".adoc", ".txt", ".json", ".jsonl", ".csv", ".tsv",
+            ".lock", ".sum", ".svg"}
+MAX_BYTES = 5 * 1024 * 1024  # 單檔讀取上限：被審的 repo 不可信，避免超大檔耗盡記憶體
+FALLBACK_PREFIXES = ("#", "//", "/*")
+SHEBANG_RE = re.compile(
+    r"#!\s*(?:\S*/)?(?:env\s+(?:-\S+\s+)*)?(?:sh|bash|zsh|python[\d.]*|ruby|perl)(?:\s|$)")
+
+
+def comment_lang(path, text):
+    """回傳 'hash' | 'slash' | 'dash' | 'other'。無副檔名時看 shebang。"""
+    if os.path.basename(path).lower() in HASH_COMMENT_NAMES:
+        return "hash"
+    ext = os.path.splitext(path)[1].lower()
+    if ext in HASH_COMMENT_EXTS:
+        return "hash"
+    if ext in SLASH_COMMENT_EXTS:
+        return "slash"
+    if ext in DASH_COMMENT_EXTS:
+        return "dash"
+    if not ext and text and SHEBANG_RE.match(text.split("\n", 1)[0]):
+        return "hash"
+    return "other"
+
+
+def split_lines(text):
+    """以 \\n 切行並去掉行尾 \\r（與 git diff 行號一致；\\f 等不算換行），結尾換行不產生空行。"""
+    parts = text.split("\n")
+    if parts and parts[-1] == "":
+        parts.pop()
+    return [p[:-1] if p.endswith("\r") else p for p in parts]
+
+
+def block_comment_lines(text):
+    """回傳屬於 /* … */ 區塊註解的行號集合（1 起算，行號依 split_lines）。
+
+    保守設計：只在「去前導空白後以 /* 開頭」的行開啟區塊，區塊在其後第一個 */ 結束。
+    - 開頭行、區塊中間行、結尾行算註解行；但若 */ 之後同一行還有非空白內容
+      （如「/* note */ int x = 31337;」），該行不算註解行，照常比對。
+    - 行中間（非行首）出現的 /* 一律忽略、不開區塊。
+    - 不追蹤任何字串語法（引號、反引號、跳脫、raw string 各語言規則不同，補一種漏一種）。
+    取捨：行中 /* 若真是註解開頭，其後區塊內的行會被當程式碼比對 —— 只會多報。
+    剩餘漏報面：多行字串／raw string 內某行恰以 /* 起頭時會被當成區塊開頭。
+    檔尾仍有未關閉的區塊時回傳 None（呼叫端退回逐行「/* 起頭」判定）。
+    """
+    lines, in_block = set(), False
+    for i, ln in enumerate(split_lines(text), 1):
+        if in_block:
+            rest = ln
+        else:
+            s = ln.lstrip()
+            if not s.startswith("/*"):
+                continue
+            rest = s[2:]
+            in_block = True
+        end = rest.find("*/")
+        if end < 0:
+            lines.add(i)
+            continue
+        in_block = False
+        if not rest[end + 2:].strip():
+            lines.add(i)
+    return None if in_block else lines
+
+
+def is_comment(path, line, lang, block_lines=None, lineno=0):
+    """依語言判斷新增行是否為註解行。
+
+    - hash：# 起頭；slash：// 起頭（.php 另含 #），區塊註解依 block_lines（檔案目前內容中
+      以行首 /* 開啟的區塊，見 block_comment_lines），取不到內容或檔尾區塊未關閉（None）時
+      退回「/* 起頭」；dash：-- 起頭；
+      other：# // /* 起頭。任何語言「* 起頭」都不視為註解。
+    - Python 三引號 docstring 不視為註解，其中字面值照常比對。
+    """
+    s = line.lstrip()
+    if lang == "hash":
+        return s.startswith("#")
+    if lang == "slash":
+        if s.startswith("//"):
+            return True
+        if (s.startswith("#") and not s.startswith("#[")
+                and os.path.splitext(path)[1].lower() == ".php"):
+            return True  # PHP 8 的 #[Attr] 是屬性不是註解
+        if block_lines is None:
+            return s.startswith("/*")
+        return lineno in block_lines
+    if lang == "dash":
+        return s.startswith("--")
+    return s.startswith(FALLBACK_PREFIXES)
+
+
+LIT_RE = re.compile(
+    r'"((?:[^"\\\n]|\\.)*)"'
+    r"|'((?:[^'\\\n]|\\.)*)'"
+    r"|(?<![\w.])(-?\d+(?:\.\d+)?)(?![\w.])"
+)
+HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+C_ESC_RE = re.compile(rb'\\([0-7]{3}|.)', re.S)
+C_ESC = {b"a": b"\a", b"b": b"\b", b"t": b"\t", b"n": b"\n", b"v": b"\v", b"f": b"\f", b"r": b"\r"}
+
+
+def visible(s):
+    """控制字元改成可見的 \\xNN：字面值與檔名來自被審的 repo，原樣輸出可操縱終端機。"""
+    return CTRL_RE.sub(lambda m: "\\x%02x" % ord(m.group()), s)
+
+
+def unquote_path(p):
+    """還原 git 對含雙引號、反斜線、控制字元的路徑所加的 C 式引號。"""
+    if len(p) < 2 or p[0] != '"' or p[-1] != '"':
+        return p
+
+    def sub(m):
+        e = m.group(1)
+        return bytes([int(e, 8) & 255]) if len(e) == 3 else C_ESC.get(e, e)
+    return C_ESC_RE.sub(sub, p[1:-1].encode("utf-8")).decode("utf-8", "replace")
+
+
+def is_doc(path):
+    name = path.rsplit("/", 1)[-1].lower()
+    if name in HASH_COMMENT_NAMES:
+        return False  # CMakeLists.txt 是程式
+    return os.path.splitext(name)[1] in DOC_EXTS or "-lock." in name
+
+
+def git(args, root=None, check=True):
+    p = subprocess.run(["git", "-c", "core.quotepath=off"] + args, cwd=root,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if check and p.returncode != 0:
+        raise RuntimeError(p.stderr.decode("utf-8", "replace").strip())
+    return p
+
+
+def is_test_file(path, tested=frozenset()):
+    """tested：有測試檔對應的主檔名。job_spec.py 若另有 test_job_spec.py 在測它，就是實作檔。"""
+    parts = path.split("/")
+    name = parts[-1]
+    # 不分大小寫（Swift 的 Tests/），並含 C# 慣用的「專案名.Tests/」
+    if any(seg.lower() in TEST_DIRS or seg.lower().endswith((".test", ".tests")) for seg in parts[:-1]):
+        return True
+    if ".test." in name or ".spec." in name or name == "tests.py":
+        return True
+    base = name.rsplit(".", 1)[0] if "." in name else name
+    if base.endswith(("_test", "_spec", "Test", "Tests")) and "." in name and base not in tested:
+        return True
+    if name.startswith("test_") and name.endswith(".py"):
+        return True
+    return False
+
+
+def file_stem(path):
+    name = path.rsplit("/", 1)[-1]
+    return name.rsplit(".", 1)[0] if "." in name.lstrip(".") else name
+
+
+def test_stem(path):
+    name = path.rsplit("/", 1)[-1]
+    base = name.rsplit(".", 1)[0] if "." in name else name
+    for suf in (".test", ".spec", "_test", "_spec", "Tests", "Test"):
+        if base.endswith(suf) and len(base) > len(suf):
+            base = base[: -len(suf)]
+            break
+    if base.startswith("test_") and len(base) > 5:
+        base = base[5:]
+    return base
+
+
+def test_stems(path):
+    """測試檔可能對應的主檔名。test_job_spec.py 可能在測 job，也可能在測 job_spec。"""
+    stems, base = {test_stem(path)}, file_stem(path)
+    if base.startswith("test_") and len(base) > 5:
+        stems.add(base[5:])
+    return stems
+
+
+def extract(line):
+    out = []
+    for m in LIT_RE.finditer(line):
+        if m.group(3) is not None:
+            val = m.group(3)
+            try:
+                if abs(float(val)) < 3:
+                    continue
+            except ValueError:
+                continue
+        else:
+            val = m.group(1) if m.group(1) is not None else m.group(2)
+            if len(val) < 3 or not val.strip():
+                continue
+        if val.lower() in EXCLUDED:
+            continue
+        out.append(val)
+    return out
+
+
+def decode(data):
+    if b"\0" in data:
+        return None
+    return data.decode("utf-8", "replace")
+
+
+def parse_diff(text):
+    """回傳 ({path: [(lineno, text)]} 新增行, 出現在 diff 的非刪除檔集合)。"""
+    added, files = {}, []
+    cur, lineno = None, 0
+    old_left = new_left = 0  # 目前區塊還剩幾行；歸零前的 +++ / --- 是內容，不是檔頭
+    for raw in split_lines(text):
+        if old_left > 0 or new_left > 0:
+            if raw.startswith("+"):
+                if cur is not None:
+                    added[cur].append((lineno, raw[1:]))
+                lineno += 1
+                new_left -= 1
+            elif raw.startswith("-"):
+                old_left -= 1
+            elif not raw.startswith("\\"):  # 「\ No newline at end of file」不計入行數
+                lineno += 1
+                old_left -= 1
+                new_left -= 1
+            continue
+        if raw.startswith("+++ "):
+            tgt = unquote_path(raw[4:].rstrip("\t"))
+            if tgt == "/dev/null":
+                cur = None
+            else:
+                cur = tgt[2:] if tgt.startswith("b/") else tgt
+                if cur not in added:
+                    added[cur] = []
+                    files.append(cur)
+            continue
+        if raw.startswith("--- ") or raw.startswith("diff --git"):
+            if raw.startswith("diff --git"):
+                cur = None
+            continue
+        m = HUNK_RE.match(raw)
+        if m:
+            lineno = int(m.group(2))
+            old_left = int(m.group(1) or 1)
+            new_left = int(m.group(3) or 1)
+    return added, files
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="fixturecheck",
+        description="提示實作新增行字面值與測試檔字面值相同處（僅提示，非判決）。")
+    ap.add_argument("--staged", action="store_true", help="比對索引 vs HEAD（預設工作樹 vs HEAD）")
+    ap.add_argument("--tests", nargs="+", default=[], metavar="路徑", help="額外納入的測試檔")
+    ap.add_argument("--max", type=int, default=30, metavar="N", help="最多印 N 筆（預設 30）")
+    args = ap.parse_args()  # 未知參數 → argparse 以 rc=2 結束
+    if args.max < 0:
+        print("fixturecheck: --max 不可為負", file=sys.stderr)
+        return 2
+
+    try:
+        root = git(["rev-parse", "--show-toplevel"]).stdout.decode().strip()
+    except FileNotFoundError:
+        print("fixturecheck: 找不到 git 指令，請先安裝或檢查 PATH", file=sys.stderr)
+        return 2
+    except RuntimeError:
+        print("fixturecheck: 不在 git repo 內", file=sys.stderr)
+        return 2
+    if not root:
+        print("fixturecheck: 不在 git repo 內（bare repo？）", file=sys.stderr)
+        return 2
+
+    extra_tests = []
+    real_root = os.path.realpath(root)
+    for t in args.tests:
+        if not os.path.isfile(t):
+            print("fixturecheck: --tests 路徑不存在或不是檔案：%s" % t, file=sys.stderr)
+            return 2
+        extra_tests.append(os.path.relpath(os.path.realpath(t), real_root).replace(os.sep, "/"))
+
+    if git(["rev-parse", "--verify", "-q", "HEAD"], root, check=False).returncode == 0:
+        base = "HEAD"
+    else:
+        base = git(["hash-object", "-t", "tree", os.devnull], root).stdout.decode().strip()
+    diff_args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--src-prefix=a/", "--dst-prefix=b/"]
+    scope = ["--cached", base, "--"] if args.staged else [base, "--"]
+    diff_text = git(diff_args + scope, root).stdout.decode("utf-8", "replace")
+    added, diff_files = parse_diff(diff_text)
+    noted = set()
+
+    def skip_note(path, why):
+        if path not in noted:
+            noted.add(path)
+            print("fixturecheck: 略過 %s（%s）" % (visible(path), why), file=sys.stderr)
+
+    def read_content(path):
+        if args.staged:
+            size = git(["cat-file", "-s", ":" + path], root, check=False)
+            if size.returncode == 0:
+                if int(size.stdout) > MAX_BYTES:
+                    skip_note(path, "超過大小上限")
+                    return None
+                return decode(git(["show", ":" + path], root).stdout)
+        # 不跟隨連結、開檔不等待：被審的 repo 可放指向 FIFO 或 /dev/zero 的連結讓工具卡死
+        full = os.path.join(root, path)
+        try:
+            if os.path.lexists(full) and not stat.S_ISREG(os.lstat(full).st_mode):
+                skip_note(path, "不是一般檔")
+                return None
+            with open(os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+                data = f.read(MAX_BYTES + 1)
+        except OSError:
+            return None
+        if len(data) > MAX_BYTES:
+            skip_note(path, "超過大小上限")
+            return None
+        return decode(data)
+
+    # .gitattributes 的 -diff 會讓文字檔也只顯示「Binary files differ」；內容其實是文字的重取一次
+    if re.search(r"^Binary files ", diff_text, re.M):
+        stats = git(["diff", "--numstat", "-z", "--no-renames", "--diff-filter=d", "--no-ext-diff", "--no-textconv"]
+                    + scope, root).stdout.decode("utf-8", "replace").split("\0")
+        hidden = [e[4:] for e in stats if e.startswith("-\t-\t")]
+        hidden = sorted(p for p in hidden if p not in added and read_content(p) is not None)
+        old_of = {}  # 改名或複製前的路徑；不一併給 git 的話，沒改的舊行也會被當成新增
+        if hidden:
+            names = git(["diff", "--name-status", "-z", "--diff-filter=RC", "--no-ext-diff", "--no-textconv"]
+                        + scope, root).stdout.split(b"\0")
+            old_of = {new.decode("utf-8", "replace"): old for old, new in zip(names[1::3], names[2::3])}
+        # 只取需要的檔，二進位大檔才不會佔滿記憶體；分批是因為指令列長度有上限
+        for i in range(0, len(hidden), 200):
+            part = hidden[i:i + 200]
+            more, more_files = parse_diff(git(["--literal-pathspecs"] + diff_args + ["--text"] + scope
+                                              + [p.encode("utf-8") for p in part]
+                                              + [old_of[p] for p in part if p in old_of],
+                                              root).stdout.decode("utf-8", "replace"))
+            more_files = [p for p in more_files if p in part]  # 複製的來源檔也會出現在 diff 內
+            added.update((p, more[p]) for p in more_files)
+            diff_files += more_files
+
+    if not args.staged:
+        others = git(["ls-files", "--others", "--exclude-standard", "-z"], root).stdout
+        for path in others.decode("utf-8", "replace").split("\0"):
+            if not path or path in added:
+                continue
+            text = read_content(path)
+            if text is None:
+                continue
+            added[path] = list(enumerate(split_lines(text), 1))
+            diff_files.append(path)
+
+    tracked = git(["ls-files", "-z"], root).stdout.decode("utf-8", "replace").split("\0")
+    # 去掉後綴後與原名相同的（Test.java）沒有指向別的檔，不可拿來把自己判成實作檔
+    tested = {s for p in tracked + diff_files + extra_tests if p in extra_tests or is_test_file(p)
+              for s in test_stems(p) if s != file_stem(p)}
+    impl_files = sorted(p for p in diff_files if not is_test_file(p, tested) and p not in extra_tests)
+    # 檔名分不清是實作還是測試的（utils_test.go 配 test_utils_test.go），兩種身分都保留，否則會漏報
+    test_paths = [p for p in diff_files if is_test_file(p)] + extra_tests
+    impl_stems = {file_stem(p) for p in impl_files}
+    impl_dirs = {os.path.dirname(p) for p in impl_files}
+    tracked_tests = [p for p in tracked if p and is_test_file(p)]
+    for p in tracked_tests:
+        # Django 的 tests.py 檔名不帶對象，視為測同一目錄的檔案
+        if test_stems(p) & impl_stems or (
+                p.rsplit("/", 1)[-1] == "tests.py" and os.path.dirname(p) in impl_dirs):
+            test_paths.append(p)
+
+    # 兼具實作身分的排後面：同一字面值有多個來源時，先指向確定是測試的檔
+    impl_set = set(impl_files)
+    test_paths = sorted(set(test_paths), key=lambda p: (p in impl_set, p))
+    test_lits = {}  # 字面值 → [(測試檔, 首次出現的行號), …]
+    sources = []
+    for path in test_paths:
+        text = read_content(path)
+        if text is None:
+            continue
+        sources.append(path)
+        for i, ln in enumerate(split_lines(text), 1):
+            for v in extract(ln):
+                srcs = test_lits.setdefault(v, [])
+                if not srcs or srcs[-1][0] != path:
+                    srcs.append((path, i))
+    # 檔案不和自己比對；沒有任何一組可比時不可印 0 HIT，會被當成檢查過
+    if not any(s != p for p in impl_files for s in sources):
+        if sources and not impl_files:
+            print("Skipped: 沒有改動的實作檔")
+        elif test_paths:
+            print("Skipped: 對應的測試檔都無法讀取")
+        elif not tracked_tests:
+            print("Skipped: no test files")
+        elif not impl_files:
+            print("Skipped: 沒有改動的實作檔")
+        else:
+            print("Skipped: 有測試檔，但檔名對不上改動的檔案；可用 --tests 指定")
+        return 0
+
+    hits, seen = [], set()
+    for path in impl_files:
+        lines_added = added.get(path, [])
+        if not lines_added:
+            continue
+        content = read_content(path)
+        lang = comment_lang(path, content)
+        blocks = block_comment_lines(content) if lang == "slash" and content is not None else None
+        for lineno, ln in lines_added:
+            if is_comment(path, ln, lang, blocks, lineno):
+                continue
+            for v in extract(ln):
+                key = (path, lineno, v)
+                src = next((s for s in test_lits.get(v, ()) if s[0] != path), None)
+                if key in seen or src is None:
+                    continue
+                seen.add(key)
+                tp, tl = src
+                hits.append((path, lineno, "HIT %s:%d literal=%s test=%s:%d" % (
+                    visible(path), lineno, visible(v), visible(tp), tl)))
+    hits.sort(key=lambda h: (is_doc(h[0]), h[0], h[1]))
+    for h in hits[: args.max]:
+        print(h[2])
+    if len(hits) > args.max:
+        print("… truncated (%d total)" % len(hits))
+    print("═══ %d HIT ═══" % len(hits))
+    return 1 if hits else 0
+
+
+if __name__ == "__main__":
+    try:
+        try:
+            rc = main()
+        except SystemExit as e:  # argparse 印完說明或參數錯誤後直接結束
+            rc = e.code
+        sys.stdout.flush()  # 在這裡就讓寫出失敗浮現，不留到直譯器結束時才變成別的退出碼
+    except Exception as e:  # 未攔下的例外會以 rc=1 結束，和「有命中」混淆
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)  # 可能就是輸出寫不進去，結束時再寫一次會變成 rc=120
+        try:
+            if isinstance(e, (RuntimeError, UnicodeDecodeError)):
+                print("fixturecheck: git 執行失敗：%s" % e, file=sys.stderr)
+            elif not isinstance(e, BrokenPipeError):  # 讀取端提早關閉（例如接 head）很常見，不必提示
+                print("fixturecheck: 執行失敗：%s: %s" % (type(e).__name__, e), file=sys.stderr)
+        except OSError:  # 錯誤訊息也寫不進去（例如 2>&1 到滿的磁碟）
+            os.dup2(1, 2)
+        rc = 3
+    sys.exit(rc)

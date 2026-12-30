@@ -1,0 +1,211 @@
+#!/bin/zsh
+# mutcheck —— 變異測試一鍵版：把目標檔「弄壞」一處，確認測試會變紅，再原樣還原
+# 用法：mutcheck <目標檔> <sed -E 改法> -- <測試指令…>
+#   例：mutcheck src/add.sh 's/\+/-/' -- tests/add.test.sh
+# 流程：備份 → 基準跑一次（須 rc=0）→ 套 sed → 確認真的有改到 → 跑測試 → 還原並比對備份
+# 退出碼：0 KILLED（測試變紅，證明抓得到）｜1 SURVIVED（測試照綠，抓不到這個變異）
+#         2 參數錯／目標檔不存在或不可寫／目標檔已被另一個 mutcheck 鎖住｜3 基準就沒過｜4 sed 沒改到任何內容｜5 還原失敗，或目標檔在執行期間被別人改過（不覆寫；備份路徑見訊息，請手動處理）
+#         6 被 INT / TERM / HUP / PIPE / QUIT 中斷（已還原）
+# 鎖：執行期間在目標檔旁建 .<檔名>.mutcheck-lock 目錄；被強制結束而殘留時，下次執行會印出復原方式
+#     可把 .*.mutcheck-lock 加入忽略清單（.gitignore 或 .git/info/exclude）：否則會檢查「工作區須乾淨」的測試在基準就失敗，殘留的鎖也可能被誤 commit
+#
+# --expect-pass 模式（反向：抓「實作只對原測試值寫死特例」）
+# 用法：mutcheck --expect-pass <測試檔> <sed -E 改法> -- <測試指令…>
+#   以 sed 把測試檔的輸入與預期一起改成新值，期待測試仍綠；變紅代表實作可能寫死原測試值
+#   例：mutcheck --expect-pass t/add.test.sh 's/add 2 3 = 5/add 4 6 = 10/' -- t/add.test.sh
+# 流程：備份 → 基準跑一次（須 rc=0）→ 套 sed → 確認有改到 → 印 changed_lines=<行數> 與 unified diff
+#       （最多 20 行，超過印 … 截斷）→ 跑測試 → 還原並比對備份
+# 退出碼：0 HELD（新值下測試照綠）｜1 HARDCODE-SUSPECT（新值下測試變紅，疑似寫死）｜2–6 同上
+# 測試輸出寫進暫存 log，只印最後一行：讓本工具的輸出夠短，可直接貼進審查當重現證據
+setopt null_glob
+
+expect_pass=0
+if [[ "$1" == "--expect-pass" ]]; then
+  expect_pass=1
+  shift
+  if (( $# < 4 )) || [[ "$3" != "--" ]]; then
+    print -ru2 -- "用法：mutcheck --expect-pass <測試檔> <sed -E 改法> -- <測試指令…>"
+    exit 2
+  fi
+fi
+
+if (( $# < 4 )) || [[ "$3" != "--" ]]; then
+  print -ru2 -- "用法：mutcheck <目標檔> <sed -E 改法> -- <測試指令…>"
+  exit 2
+fi
+target=$1 expr=$2
+shift 3
+if [[ ! -f "$target" ]]; then
+  print -ru2 -- "mutcheck: 目標檔不存在：$target"
+  exit 2
+fi
+if [[ ! -w "$target" ]]; then
+  print -ru2 -- "mutcheck: 目標檔不可寫：$target"
+  exit 2
+fi
+
+# 鎖放在目標檔旁邊而不是暫存目錄：兩個終端機的 TMPDIR 可能不同，放暫存目錄會互相看不到
+real=${target:A}
+lock=${real:h}/.${real:t}.mutcheck-lock
+bakdir= bak= mut= log= child= mutated=0
+
+# 印出由備份 $1 救回目標檔、再清掉鎖的步驟
+recovery() {
+  print -ru2 -- "  1. 先看差異，確認有沒有要留的修改：diff ${(qq)1} ${(qq)real}"
+  print -ru2 -- "  2. 還原：cp -p ${(qq)1} ${(qq)real}"
+  print -ru2 -- "  3. 清除鎖：rm -r ${(qq)lock}"
+}
+unlock() { [[ "$(cat "$lock/pid" 2>/dev/null)" == $$ ]] && rm -rf -- "${lock:?}"; }
+# 先放鎖再刪備份：中途被強制結束時，不會留下指向已刪備份的鎖
+cleanup() { unlock; [[ -n $bakdir ]] && rm -rf -- "${bakdir:?}"; }
+# 終端機的 Ctrl-C 會送給整個前景群組；寫目標檔的 cp 若被中斷會留下半個檔，所以讓它忽略訊號
+shielded() { ( trap '' INT TERM HUP PIPE QUIT; "$@" ) }
+# 別的使用者的程序會因權限不足而送不出訊號，但它確實還在；LC_ALL=C 讓錯誤訊息不隨語系改變
+alive() { [[ $1 == <1-> ]] && { kill -0 $1 2>/dev/null || [[ "$(LC_ALL=C; kill -0 $1 2>&1)" == *"not permitted"* ]] } }
+takelock() { mkdir -- "$lock" 2>/dev/null && print -r -- $$ >| "${lock:?}/pid"; }
+
+restore() {
+  trap '' INT TERM HUP PIPE QUIT
+  (( mutated )) || return 0
+  if ! cmp -s -- "$bak" "$target"; then
+    if ! cmp -s -- "$mut" "$target"; then
+      print -ru2 -- "❌ mutcheck: $target 在執行期間被改過（已不是變異版），為免蓋掉新內容不自動還原。原始內容備份：$bak"
+      recovery "$bak"
+      return 1
+    fi
+    if ! { cp -p -- "$bak" "${target:?}" && cmp -s -- "$bak" "$target" }; then
+      print -ru2 -- "❌ mutcheck: 還原失敗，請手動執行：cp -p ${(qq)bak} ${(qq)target}"
+      recovery "$bak"
+      return 1
+    fi
+  fi
+  # 修改時間要比變異期間的編譯產物新，否則 make 會以為產物是最新的而留下變異版
+  touch -- "${target:?}"
+  return 0
+}
+runtest() { "$@" >| "${log:?}" 2>&1 & child=$!; wait $child; local r=$?; child=; return r; }
+on_signal() {
+  trap '' INT TERM HUP PIPE QUIT
+  if [[ -n $child ]]; then
+    # 先凍結再殺：否則殺完孫進程、還沒殺到子進程的空檔，子進程可能又生出新的孫進程
+    kill -STOP $child 2>/dev/null
+    if (( $+commands[pkill] )); then
+      pkill -TERM -P $child 2>/dev/null
+    else
+      print -ru2 -- "mutcheck: 找不到 pkill，測試指令開的子進程可能還在執行，請自行確認"
+    fi
+    kill -TERM $child 2>/dev/null
+    kill -CONT $child 2>/dev/null
+  fi
+  restore || exit 5
+  cleanup
+  exit 6
+}
+trap on_signal INT TERM HUP PIPE QUIT
+
+if ! shielded takelock; then
+  if [[ ! -d $lock ]]; then
+    print -ru2 -- "mutcheck: 無法建立鎖（目錄不可寫？）：$lock"
+    exit 2
+  fi
+  [[ -s $lock/pid ]] || sleep 1   # 對方可能剛建好鎖、還沒寫入 PID，稍等再判斷
+  holder=$(cat "$lock/pid" 2>/dev/null) oldbak=$(cat "$lock/backup" 2>/dev/null)
+  if alive "$holder"; then
+    # 只看 PID 存在不夠：PID 可能已被別的程式重用。-ww 避免指令列被截斷而看不到名稱
+    holdercmd=$(ps -ww -p "$holder" -o command= 2>/dev/null)
+    # 查不到指令列（例如精簡容器沒有 ps）時當成仍在執行：誤判成殘留會教人清掉使用中的鎖
+    if [[ -z $holdercmd || $holdercmd == *mutcheck* ]]; then
+      print -ru2 -- "mutcheck: 另一個 mutcheck（PID $holder）正在處理 $target，請等它結束。鎖：$lock"
+      [[ -n $holdercmd ]] || print -ru2 -- "  查不到 PID $holder 的指令列，無法確定它是不是 mutcheck。請自行確認：在有 ps 的環境執行 ps -ww -p $holder -o command=，Linux 也可看 /proc/$holder/cmdline"
+      # 容器重啟後 PID 容易重複：若其實是殘留的鎖，要讓使用者知道內容可能不對、去哪裡找回
+      [[ -n $holdercmd || ! -f $oldbak ]] || print -ru2 -- "  若確認它不是 mutcheck，目標檔可能仍是變異版，原始內容備份：$oldbak"
+      exit 2
+    fi
+  fi
+  print -ru2 -- "mutcheck: $target 有上次殘留的鎖（持有者 PID ${holder:-不明} 已不在）：$lock"
+  if [[ -n $oldbak && -f $oldbak ]]; then
+    print -ru2 -- "目標檔可能仍是變異版，原始內容備份：$oldbak"
+    recovery "$oldbak"
+  else
+    print -ru2 -- "  找不到備份；請先確認目標檔內容正確（例如用 git diff），再清除鎖：rm -r ${(qq)lock}"
+  fi
+  exit 2
+fi
+
+# mktemp -d 建的目錄是 700：備份沿用原檔權限，直接放共用暫存目錄會讓其他帳號讀到
+bakdir=$(mktemp -d "${TMPDIR:-/tmp}/mutcheck-bak.XXXXXX") || { cleanup; exit 2; }
+bakdir=${bakdir:A}
+bak=$bakdir/orig mut=$bakdir/mutated log=$bakdir/log
+cp -p -- "$target" "${bak:?}" && : >| "${log:?}" && print -r -- "$bak" >| "${lock:?}/backup" || { cleanup; exit 2; }
+print -ru2 -- "mutcheck: 備份 $target → $bak"
+
+runtest "$@"; base=$?
+if (( base != 0 )); then
+  print -r -- "⚠️ mutcheck BASELINE-FAIL：未變異時測試就 rc=$base，變異結果無意義｜$(tail -1 "$log")"
+  cleanup
+  exit 3
+fi
+
+# 先寫到暫存檔：sed 失敗或沒改到時，完全不必動目標檔
+if ! sed -E "$expr" "$bak" >| "${mut:?}"; then
+  print -ru2 -- "mutcheck: sed 改法無法套用：$expr"
+  cleanup
+  exit 2
+fi
+if cmp -s -- "$bak" "$mut"; then
+  print -r -- "⚠️ mutcheck NO-OP：sed 改法沒改到 $target 任何內容（$expr）"
+  cleanup
+  exit 4
+fi
+if ! cmp -s -- "$bak" "$target"; then
+  print -ru2 -- "❌ mutcheck: $target 在基準測試期間被改過，未套用變異、目標檔維持現狀。開始時的內容備份：$bak"
+  unlock
+  exit 5
+fi
+mutated=1
+if ! shielded cp -- "$mut" "${target:?}"; then
+  # 可能只寫了一半，內容不等於變異版，restore 會保留備份並回報
+  restore || exit 5
+  print -ru2 -- "mutcheck: 無法寫入變異：$target"
+  cleanup
+  exit 2
+fi
+mutdiff=$(diff -- "$bak" "$target" | grep -E '^[<>]' | head -2 | tr '\n' ' ')
+
+if (( expect_pass )); then
+  udiff=$(diff -u --label "$target.orig" --label "$target" -- "$bak" "$target")
+  # 跳過前兩行檔頭（---/+++），刪除與新增行數取大者當變更行數
+  ndel=$(print -r -- "$udiff" | tail -n +3 | grep -c '^-')
+  nadd=$(print -r -- "$udiff" | tail -n +3 | grep -c '^+')
+  print -r -- "changed_lines=$(( ndel > nadd ? ndel : nadd ))"
+  dlines=("${(@f)udiff}")
+  if (( ${#dlines} > 20 )); then
+    print -rl -- "${(@)dlines[1,20]}" "…（diff 共 ${#dlines} 行，已截斷）"
+  else
+    print -rl -- "${(@)dlines}"
+  fi
+
+  runtest "$@"; rc=$?
+  restore || exit 5
+
+  if (( rc == 0 )); then
+    print -r -- "✅ mutcheck HELD：$target 套「$expr」後 $1 仍 rc=0，實作對新值同樣成立"
+    cleanup
+    exit 0
+  fi
+  print -r -- "❌ mutcheck HARDCODE-SUSPECT：$target 套「$expr」後 $1 rc=$rc（基準 rc=0），實作可能寫死原測試值｜測試末行：$(tail -1 "$log")"
+  cleanup
+  exit 1
+fi
+
+runtest "$@"; rc=$?
+restore || exit 5
+
+if (( rc != 0 )); then
+  print -r -- "✅ mutcheck KILLED：$target 套「$expr」後 $1 rc=$rc（基準 rc=0）｜變異：$mutdiff｜測試末行：$(tail -1 "$log")"
+  cleanup
+  exit 0
+fi
+print -r -- "❌ mutcheck SURVIVED：$target 套「$expr」後 $1 仍 rc=0，測試抓不到這個變異｜變異：$mutdiff"
+cleanup
+exit 1
