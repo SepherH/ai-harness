@@ -32,6 +32,8 @@ echo 'source ~/ai-harness/claude_start.sh' >> ~/.zshrc
 | `crcheck` | 機械檢查：shell、Python、JS、PHP、JSON、YAML 等語法，金鑰，debug 殘留，Go 的 vet 與測試；也可單獨執行 |
 | `ipinfo`、`/ipinfo` | 查單一 IP 的組織與位置 |
 | `domaininfo`、`/domaininfo` | 查網域註冊資訊 |
+| `/delegate` | 把重構拆成幾塊，派多個 subagent 同時做，中途可以改指令；沒指定切法時會先列出切分讓你確認 |
+| `opus-worker`、`sonnet-worker`、`haiku-worker` | 三種 agent：需要判斷的工作、規則固定的批次工作、單次查詢。Claude 會依說明自動選用，也可以直接指名，用的是你自己的額度 |
 
 ## 第一次用 `/code-review`
 
