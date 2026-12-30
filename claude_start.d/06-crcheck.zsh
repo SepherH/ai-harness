@@ -603,19 +603,20 @@ crcheck_gitleaks_index() {
 }
 
 _crcheck_secret() {
-    local f out rc sflag="" h inc=0
+    local bk='(.([Bb][Aa][Kk]|[Oo][Ll][Dd]|[Oo][Rr][Ii][Gg])|\~)' f base out rc sflag="" h inc=0
     local -a sens=() hits=()
     for f in $files $untracked; do
         (( ${gone[(Ie)$f]} && ! ${untracked[(Ie)$f]} )) && continue          # 已從版控移除：內容不會進 commit；沒 ignore 者仍算未追蹤檔，照判
         (( staged )) || [[ -e "$root/$f" || -L "$root/$f" ]] || continue     # 工作樹已刪除
-        case "${f:t}" in
-            *.example|*.sample|*.template|*.dist) continue ;;   # 範本本來就該進版控
+        base=${f:t}; while [[ $base == ?*${~bk} ]]; do base=${base%${~bk}}; done   # 備份檔與原檔同樣判定
+        case "$base" in
+            *.example|*.sample|*.template|*.dist|.env(rc|)[_-](example|sample|template|dist)) continue ;;   # 範本本來就該進版控
         esac
-        case "${f:t}" in
-            .env|.env.*|*.pem|*.key|*.p12|id_rsa|id_dsa|id_ecdsa|id_ed25519) sens+=("$f") ;;
+        case "$base" in
+            .env|.env[._-]*|.envrc|.envrc[._-]*|*.pem|*.key|*.p12|id_rsa|id_dsa|id_ecdsa|id_ed25519) sens+=("$f") ;;
             credentials*|secrets*)   # 只認資料檔；secrets.go、credentials_test.py 是原始碼
-                case "${(L)f:t:e}" in
-                    ''|json|yml|yaml|ini|toml|xml|env|conf|cfg|properties|txt|csv) sens+=("$f") ;;
+                case "${(L)base:e}" in
+                    ''|json|yml|yaml|ini|toml|xml|env|conf|cfg|properties|txt|csv|tfvars) sens+=("$f") ;;
                 esac ;;
         esac
     done

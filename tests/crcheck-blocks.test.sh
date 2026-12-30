@@ -214,10 +214,10 @@ t '正則：JSON 的 "password":' 0 '1 hits（僅正則' "$PW"  "echo '{\"passwo
 t "正則：PHP 的 'password' =>" 0 '1 hits（僅正則' "$PW"  "echo \"'password' => '$PW',\" >c.txt; $A"
 t '正則：AWS_SECRET_ACCESS_KEY=' 0 '1 hits（僅正則' "$PW"  "echo 'AWS_SECRET_ACCESS_KEY=$PW' >a.txt; $A"
 t '正則：一般內容不得命中' 0 '0 hits（僅正則' ''  "echo 'the token bucket is full' >a.txt; $A"
-for f in id_rsa id_ed25519 .env .env.local credentials secrets.yml credentials.json server.pem; do
+for f in id_rsa id_ed25519 .env .env.local .env-prod .env_local .env~ .env.bak .envrc .envrc.local .envrc-local .envrc_local .envrc~ credentials.BAK id_ed25519.bak.old id_rsa.bak id_rsa~ server.key.old credentials secrets.yml credentials.json secrets.tfvars credentials.bak credentials.old secrets.orig server.pem; do
     t "敏感檔名：$f → FAIL" 1 "敏感檔名;;$f 出現在" ''  "echo x >$f; $A"
 done
-t '敏感檔名：範本與原始碼不得 FAIL' 0 'Files: 9' '敏感檔名'  "for f in .env.dist .env.template .env.example .env.sample .env.local.example credentials.json.example secrets.go id_rsa.pub; do echo x >\$f; done; echo 'x = 1' >credentials_test.py; $A"
+t '敏感檔名：範本與原始碼不得 FAIL' 0 'Files: 19' '敏感檔名'  "for f in .environment .env-example .env-template .env-dist .envrc-example .env.example.BAK .env-example.old .env.example.bak .env_sample secrets.go.bak .env.dist .env.template .env.example .env.sample .env.local.example credentials.json.example secrets.go id_rsa.pub; do echo x >\$f; done; echo 'x = 1' >credentials_test.py; $A"
 
 # ── 衝突標記 ──
 t '衝突：七個 = 的標題底線 → WARN' 0 '⚠ WARN;;README.rst:2' '❌'  "printf 'Example\n=======\n\ntext\n' >README.rst; $A"

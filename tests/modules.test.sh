@@ -207,7 +207,12 @@ for c in \
     'https://john.doe:SECRET@example.com/|example.com|https://example.com/' \
     'https://u:SEC@RET@example.com:8080/a?token=SECRET#SECRET|example.com|https://example.com:8080/a' \
     'john.doe:SECRET@example.com|example.com|example.com' \
-    'u:SECRET@example.com/r/https://foo/|example.com|example.com/r/https://foo/' \
+    'u:SECRET@example.com/r/https://foo/|example.com|example.com' \
+    'https://example.com/r/https://u:SECRET/|example.com|https://example.com' \
+    'https://example.com/r/john.doe%3ASECRET|example.com|https://example.com' \
+    'https://example.com/r/john.doe%3aSECRET|example.com|https://example.com' \
+    'https://example.com/r/john.doe%40SECRET|example.com|https://example.com' \
+    'https://example.com/app;jsessionid=SECRET|example.com|https://example.com/app' \
     'https://example.com/cb?token=SECRET|example.com|https://example.com/cb' \
     'https://example.com/cb#SECRET|example.com|https://example.com/cb' \
     'https://example.com?mail=a@example.net&token=SECRET|example.com|https://example.com' \
@@ -227,6 +232,31 @@ hasnt 'domaininfo：多餘參數不洩漏' "$(domaininfo --json -- example.com '
 hasnt 'domaininfo：多餘參數不洩漏（沒寫協定）' "$(domaininfo -- example.com 'u:SECRET@example.net/r/https://foo/' 2>&1)" SECRET
 eq 'domaininfo：未知旗標只印旗標名' "$(domaininfo '-uhttps://u:SECRET@example.com' 2>&1 | head -1)" '❌ domaininfo: 未知旗標：-uhttps'
 hasnt 'domaininfo：未知旗標不洩漏' "$(domaininfo --json --url='https://u:SECRET@example.net/' 2>&1)" SECRET
+# 看不出哪一段是主機（密碼含未編碼的 @ / #，或被 shell 切斷）：拒絕、不查 whois、不印片段
+for c in 'https://user:p@ss.example/SECRET@example.com' 'https://john@doe.example/SECRET@example.com' 'https://john.doe:pa/SECRET@example.com' \
+    'https://john.doe:p#SECRET@example.com' 'https://john.doe:SECRET' 'john.doe:SECRET' \
+    'https://ada:dead:beef/xSECRET@example.com' 'https://ab.cd:12:34/SECRET@example.com' '//john.doe:SECRET' \
+    'https:/john.doe:SECRET' 'https:///john.doe:SECRET' 'https://https://john.doe:SECRET' \
+    'https://john.doe:/SECRET@example.com' 'https://john.doe:?SECRET@example.com' 'https://john.doe:SE:SECRET' \
+    'https://john.doe:123456/SECRET@example.com' 'https://john.doe%3ASECRET' 'https://ada:dead:beef' 'https://ab.cd::5%SECRET' 'https://ab.cd::12' 'https://ab.cd;t=SECRET' 'https://ab.cd&t=SECRET' 'https://ab.cd,SECRET' 'ab.cd::5%SECRET' \
+    'john.doe://SECRET' 'john.doe://p/SECRET@example.com' 'https://john.doe:123456' \
+    'https://john.doe:/SECRET' 'https://john.doe:@SECRET' \
+    'https://john.doe:12/SECRET@example.com' 'https://host.example:8443/@me' 'https://john.doe:12/SECRET#@example.com'; do
+    : >"${STUB_LOG:?}"; out=$(domaininfo --json -- "$c" 2>&1); eq "domaininfo：看不出主機 → 2 $c" $? 2
+    hasnt "domaininfo：看不出主機不洩漏 $c" "$out" SECRET; hasnt "domaininfo：不印片段 $c" "$out" .example
+    eq "domaininfo：看不出主機不查 whois $c" "$(cat "$STUB_LOG")" ''
+    hasnt "ipinfo：看不出主機不洩漏 $c" "$(ipinfo --json -- "$c" 2>&1)" SECRET
+done
+for c in 'https://john@doe.example/SECRET@192.0.2.1' 'u:SECRET@192.0.2.1' 'https://u:SECRET@192.0.2.1' '192.0.2.1?t=SECRET'; do
+    out=$(ipinfo --json -- "$c" 2>&1); eq "ipinfo：帶帳密或 query → 2 $c" $? 2
+    hasnt "ipinfo：不洩漏 $c" "$out" SECRET; has "ipinfo：說明只收 IP $c" "$out" '只收 IP 本身'
+done
+for c in 2001:db8::g 192.0.2.1:http; do
+    has "ipinfo：打錯的 IP 不叫人去掉 @ $c" "$(ipinfo --json -- "$c" 2>&1)" '不是合法 IP（'
+done
+for c in 'https://[2001:db8::1]:8443/@me|https://[2001:db8::1]' 'https://[fe80::1%eth0]/|https://[fe80::1%eth0]/'; do
+    REPLY=''; _netinfo_show_url "${c%%|*}"; eq "IPv6 的冒號不當成帳密 $c" "$REPLY" "${c#*|}"
+done
 hasnt 'ipinfo：輸入網址不洩漏' "$(ipinfo --json -- 'https://u:SECRET@example.com/?t=SECRET' 2>&1)" SECRET
 
 : >"${STUB_LOG:?}"
@@ -234,7 +264,7 @@ domaininfo -- 'a;id' >/dev/null 2>&1; eq 'domaininfo：不合法輸入 → 2' $?
 domaininfo -- 192.0.2.1 >/dev/null 2>&1; eq 'domaininfo：IP → 2' $? 2
 for c in not-an-ip 'x@192.0.2.1' '192.0.2.1?x'; do ipinfo -- $c >/dev/null 2>&1; eq "ipinfo：不合法輸入 $c → 2" $? 2; done
 for c in 2001:db8::g 1:2:3:4:5:6:7 1::2::3; do ipinfo -- $c >/dev/null 2>&1; eq "ipinfo：不合法 IPv6 $c → 2" $? 2; done
-eq 'ipinfo：IP 帶多餘內容時說明要去掉什麼' "$(ipinfo --json -- '192.0.2.1#53' 2>/dev/null | jq -r .error)" '只收 IP 本身，請去掉 @ 之前或 ? # 之後的內容'
+eq 'ipinfo：IP 帶多餘內容時說明要去掉什麼' "$(ipinfo --json -- '192.0.2.1#53' 2>/dev/null | jq -r .error)" '只收 IP 本身，請去掉帳密、路徑與 ? # 之後的內容'
 eq 'ipinfo：一般不合法輸入的訊息' "$(ipinfo --json -- 192.0.2.999 2>/dev/null | jq -r .error)" '不是合法 IP：192.0.2.999'
 eq '不合法輸入不對外查詢' "$(cat "$STUB_LOG")" ''
 
@@ -269,8 +299,9 @@ eq 'ipinfo：location' "$(q .data.location)" 'ZZ / Test Region / Test City'
 eq 'ipinfo：ptr（dig 替身）' "$(q .data.ptr)" host.example.com
 has 'ipinfo：dig 用的是替身' "$(cat "$STUB_LOG")" '-x 192.0.2.1'
 
-for c in 2001:db8:0:0:0:0:0:1 2001:DB8::1; do
+for c in 2001:db8:0:0:0:0:0:1 2001:DB8::1 0:0:0:0:0:ffff:192.0.2.1; do
     : >"${STUB_LOG:?}"; ipinfo --json -- $c >/dev/null 2>&1; has "ipinfo：查詢 IPv6 $c" "$(cat "$STUB_LOG")" "-x $c"
+    eq "ipinfo：IPv6 照原樣顯示 $c" "$(ipinfo --json -- $c 2>/dev/null | jq -r .query.input)" "$c"
 done
 out=$(ipinfo --json -- 2001:db8::1 2>/dev/null); eq 'ipinfo：只有一個來源成功 → 4' $? 4
 eq 'ipinfo：IPv6 的 asn' "$(q .data.asn)" AS64496

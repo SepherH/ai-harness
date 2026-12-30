@@ -126,13 +126,49 @@ _netinfo_jarr() {
     REPLY="[$j]"
 }
 
+# 網址去掉協定後（$1），看不出哪一段是主機，回 0。只認得出下列形狀，其餘一律當成可能含帳密：
+#   主機、主機:port、[IPv6]、[IPv6]:port，前面可帶「帳密@」（沒有中括號的 IPv6 也算看不出來，由 ipinfo 自己驗證）
+#   後面（路徑、query）還有 @ 時只收主機、[IPv6]、[IPv6]:port，因為密碼可能含未編碼的 @ / ? #
+# port 是 1 到 5 位數，帳密的密碼不可為空；「帳號:數字/…」和「主機:port/路徑」分不出來，這是已知限制
+_netinfo_url_ambiguous() {
+    emulate -L zsh
+    setopt extended_glob
+    local h=${1%%[/?#]*} name='[^:@%;&=,]##' v6='\[[0-9A-Fa-f:.]##(%[A-Za-z0-9._-]##|)\]'
+    if [[ ${1#"$h"} == *@* ]]; then
+        [[ $h != (${~name}|${~v6}(:[0-9](#c1,5)|)) ]]
+    else
+        [[ $h == *:@* || ${h##*@} != (|${~name}|${~v6})(:[0-9](#c1,5)|) ]]
+    fi
+}
+
+# 供輸出用的網址 → REPLY：只留協定、主機、port 與單純的路徑；看不出主機時整段遮蔽，不印出密碼片段
+_netinfo_show_url() {
+    emulate -L zsh
+    setopt extended_glob
+    local a=$1 p h rest
+    p=${(M)a##(#i)http(s|)://}   # 只認這兩種協定，否則「帳號://密碼」會被當成協定
+    a=${a#"$p"}
+    if _netinfo_url_ambiguous "$a"; then
+        REPLY="$p(已遮蔽)"
+        return 0
+    fi
+    h=${a%%[/?#]*}
+    rest=${a#"$h"}
+    if [[ $rest == *@* ]]; then
+        h=${h%:[0-9]#} rest=''                  # 主機之後還有 @：只留協定與主機
+    fi
+    rest=${rest%%[?#\;]*}
+    [[ $rest == *(:|%3[Aa]|%40)* ]] && rest=''  # 路徑裡可能有另一個帶帳密的網址
+    REPLY=$p${h##*@}$rest
+}
+
 # 解析參數（只解析，不外連、不檢查依賴）；$1 = 1 表示接受 -w / --whois
 # 寫入呼叫端：_ni_json _ni_help _ni_whois _ni_pos _ni_input _ni_has_input _ni_uerr（第一個用法錯誤）
-# _ni_input 只供輸出：網址的帳密、?query 與 #fragment 已去除；驗證與查詢一律用 _ni_pos[1] 原值
+# _ni_input 只供輸出：網址的帳密、?query、#fragment 與可能含帳密的部分已去除，看不出主機時為 (已遮蔽)；驗證與查詢一律用 _ni_pos[1] 原值
 # 用法: _netinfo_parse_args <0|1> "$@"
 _netinfo_parse_args() {
     setopt local_options extended_glob
-    local a p REPLY
+    local a REPLY
     local -a shown
     local -i allow_w=$1 end_opts=0
     shift
@@ -161,16 +197,7 @@ _netinfo_parse_args() {
         esac
     done
     for a in "${(@)_ni_pos[1,2]}"; do
-        p=${(M)a##[A-Za-z][A-Za-z0-9+.-]#://}
-        a=${a#"$p"}
-        if [[ $a == *[/?#]*@* ]]; then
-            # 主機之後還有 @（可能是密碼含未編碼的 / ? #）：只留協定與主機
-            a=${a%%[/?#]*}
-            a=${${a##*@}%%:*}
-        else
-            a=${${a%%[?#]*}##*@}
-        fi
-        shown+=( "$p$a" )
+        _netinfo_show_url "$a"; shown+=( "$REPLY" )
     done
     if (( ${#_ni_pos} )); then
         _ni_input=${shown[1]}
@@ -479,7 +506,7 @@ _ipinfo_usage() {
         '    data   ip, ptr, asn, org（含中文對照）, org_name, isp, location, country, region, city, timezone,'
         '           hosting, proxy, mobile（true/false/null）, private_range（布林）, whois（行陣列或 null）'
         '    取不到的欄位一律 null；參數錯誤 / 缺依賴 / 被中斷時 data 為 null'
-        '    外部字串已清成合法 UTF-8（不合法位元組換成 U+FFFD）並濾除控制字元（含 ESC），'
+        '    外部字串已清成合法 UTF-8（不合法位元組換成 U+FFFD）並濾除控制字元（含 ESC）與雙向控制字元；query.input 不含網址的帳密、?query、#fragment 與可能含帳密的部分，看不出主機時為 (已遮蔽)，'
         '    單一欄位上限 512 字元（以字元計，不受 locale 影響；超過截斷並加「…(已截斷)」）'
     )
     print -rl -- "${t[@]}"
@@ -529,12 +556,17 @@ _ipinfo_validate() {
         ok=0
     fi
     if (( ok )); then
-        _ni_norm=$_ni_input
+        _ni_norm=${_ni_pos[1]}
+        _ni_input=$_ni_norm   # 已確定是 IP，不必遮蔽
         return 0
     fi
     _netinfo_clean "$_ni_input"
     _ni_uerr="不是合法 IP：$REPLY"
-    [[ $_ni_input != "${_ni_pos[1]}" ]] && _ni_uerr="只收 IP 本身，請去掉 @ 之前或 ? # 之後的內容"
+    if [[ $_ni_input == *'(已遮蔽)' && ${_ni_pos[1]} != *[@?#]* ]]; then
+        _ni_uerr="不是合法 IP（內容可能含密碼，已遮蔽）"
+    elif [[ $_ni_input != "${_ni_pos[1]}" ]]; then
+        _ni_uerr="只收 IP 本身，請去掉帳密、路徑與 ? # 之後的內容"
+    fi
     if [[ $_ni_input != *:* && $_ni_input == *[A-Za-z]* ]]; then
         print -r -u 2 -- "   要查 domain 先用：dig +short $REPLY  →  挑出 A 記錄  →  ipinfo <ip>"
     fi
@@ -916,7 +948,7 @@ _domaininfo_usage() {
         '    無法解析或日期不合法時 *_iso 與 days_left 為 null；取不到的欄位一律 null'
         '    registered=false 或 whois 失敗時，domain 與 registered 以外的 data 欄位皆為 null'
         '    參數錯誤 / 缺依賴 / 被中斷時 data 為 null'
-        '    外部字串已清成合法 UTF-8（不合法位元組換成 U+FFFD）並濾除控制字元（含 ESC），'
+        '    外部字串已清成合法 UTF-8（不合法位元組換成 U+FFFD）並濾除控制字元（含 ESC）與雙向控制字元；query.input 不含網址的帳密、?query、#fragment 與可能含帳密的部分，看不出主機時為 (已遮蔽)，'
         '    單一欄位上限 512 字元（以字元計，不受 locale 影響；超過截斷並加「…(已截斷)」）'
     )
     print -rl -- "${t[@]}"
@@ -931,6 +963,10 @@ _domaininfo_normalize() {
     # 去 protocol / path / query / 帳密 / port，留純 domain
     d=${d#(#i)http://}
     d=${d#(#i)https://}
+    if _netinfo_url_ambiguous "$d"; then
+        _ni_uerr="看不出網址裡哪一段是主機，請只給網域（不要帶帳號密碼）"
+        return 1
+    fi
     d=${d%%/*}
     d=${d%%[?#]*}
     d=${d##*@}

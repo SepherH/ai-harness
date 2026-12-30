@@ -12,7 +12,7 @@ disable-model-invocation: true
 
 ### 3.12 [fw:laravel] / [lang:php] 條件檢查（**本段含強制 tool call，不可純推理**）
 
-**A. 後門 / 鑑權繞過掃描（全 repo 掃，不限本次 diff）**——`crcheck` `[laravel]` 已跑完下列 grep 並貼出命中行；模型的工作是**逐筆判定「本次引入」vs「既有殘留」**，兩者都要列進報告。`crcheck` 未提供該區塊時自己跑：
+**A. 後門 / 鑑權繞過掃描（全 repo 掃，不限本次 diff）**——`crcheck` `[laravel]` 在這一段只查 `Route::any` / `withoutMiddleware` / 略過驗證（最多列 3 筆位置）、`cors.php`、CSRF `$except`（最多列 8 行）；測試後門（`test_only`、`debug_login`）、`config/auth.php`、nginx 設定，以及超過上限沒列出的位置，一律自己跑下列 grep。模型的工作是**逐筆判定「本次引入」vs「既有殘留」**，兩者都要列進報告。`crcheck` 未提供該區塊時自己跑：
 
 ```bash
 grep -rnE 'Route::any|->withoutMiddleware|(mock|skip|bypass|fake)_?([Ss]ign|[Aa]uth|[Vv]erify)|test[_-]?only|debug[_-]?login' routes/ app/Http/
@@ -20,7 +20,7 @@ grep -rnE "'allowed_origins'\s*=>\s*\[\s*'\*'" config/cors.php ; grep -nE 'guard
 grep -nA20 '\$except' app/Http/Middleware/VerifyCsrfToken.php ; ls nginx*.conf docker/nginx/*.conf 2>/dev/null | xargs -r grep -nE 'proxy_pass|location|auth_basic|allow|deny'
 ```
 
-本次引入的 `Route::any` / `withoutMiddleware` / 略過簽章或身分驗證的函式（如 `skipAuth`）/ `allowed_origins: ['*']` / CSRF `$except` 新增項 = **🔴 無例外**（D2）；既有殘留 → 經 3.R 確認確有問題者照實際嚴重度分級並標 `[既有]`，處置依 `code-review.md`「嚴重度上限」②：所在檔本次有改到 → 必修；沒改到 → 列「既有待裁決」先問，另開 commit 清理；修不好或未修都不阻擋本次 commit；檔案不存在 → 照抄 `Skipped: config/cors.php (not found)`，不得靜默略過。
+本次引入的 `Route::any` / `withoutMiddleware` / 略過簽章或身分驗證的函式（如 `skipAuth`）/ `allowed_origins: ['*']` / CSRF `$except` 新增項 = **🔴 無例外**（D2）；既有殘留 → 經 3.R 確認確有問題者照實際嚴重度分級並標 `[既有]`，處置依 `code-review.md`「嚴重度上限」②：所在檔本次有改到 → 必修；沒改到 → 列「既有待裁決」先問，另開 commit 清理；修不好或未修都不阻擋本次 commit；檔案不存在 → `crcheck` 印 `Skipped (檔案不存在)`，是不適用，照貼原文即可。
 
 **B. 框架正確性**：新端點有 FormRequest / `validate()`，未驗證輸入直入 model = 🔴｜新端點有 policy / gate（只有 `auth` middleware 擋不住水平越權）= 🔴｜`DB::raw` / `whereRaw` 含變數拼接 = 🔴｜mass assignment `$fillable`/`$guarded`，**`$guarded = []` = 🔴**｜migration 可 rollback（有 `down()` 且真能還原）／queue job 冪等｜Eloquent N+1（`with()` 預載入）／`SELECT *` 過取｜改 config 後是否需 `config:clear` 並寫進 Impact 段｜PHP 通用：prepared statement 不做 string concat、`strict_types` 與 param/return type、`===` 避免 type juggling、`unserialize()` 不吃不可信輸入。
 
