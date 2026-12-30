@@ -47,6 +47,19 @@ echo 'source ~/ai-harness/claude_start.sh' >> ~/.zshrc
 - `semgrep` 要連網取得規則，預設不跑；要用就設 `CRCHECK_SEMGREP=1`。
 - 登入 shell 是 bash 時（Linux、WSL 常見），在 `~/.zshrc` 加 `export CLAUDE_CODE_SHELL=$(command -v zsh)` 並從 zsh 啟動 `claude`，否則 Claude Code 會用 bash 執行指令、找不到這些函式。
 
+## 選用 hooks
+
+`hooks/` 裡的 hook 不會自動安裝，也不會動你的 `settings.json`。每支各自獨立，挑需要的用就好；詳細行為、限制與記錄檔看同目錄的同名 `.md`。
+
+| hook | 事件 | 用途 |
+|---|---|---|
+| `model-downgrade-nudge.sh` | Stop | Claude Code 曾因安全機制把 Opus 換成別的模型、目前仍不是原本那個時，提醒你可以換回 |
+
+安裝：打開 `hooks/settings.example.json`，把要用的那個區塊（`{ … }`）加進 `~/.claude/settings.json` 裡 `hooks` 的同名事件陣列；repo 不在 `~/ai-harness` 時要改路徑。存檔後在 Claude Code 輸入 `/hooks` 確認有列出來。不用了就刪掉那個區塊。
+
+- hook 自己出錯時（例如缺 `jq`）不會擋你工作，會顯示一行 `<hook 名>：WARN …`，表示那次沒有檢查。例外：執行超過設定的 `timeout`（範例為 10 秒）會被 Claude Code 中止，這時不會有 WARN，操作照常放行。
+- 記錄檔寫在 `$CC_LOG_DIR`。從沒有載入 `claude_start.sh` 的環境啟動 Claude Code 時沒有這個變數，就不寫檔，`model-downgrade-nudge.sh` 會因此無法記住提醒過，每次回覆結束都重複提醒。
+
 ## 設定
 
 | 想做的事 | 方法 |
