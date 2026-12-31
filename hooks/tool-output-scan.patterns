@@ -1,0 +1,47 @@
+# tool-output-scan 樣式檔：每行一條 ERE，空行略過，# 開頭為註解。
+# 「# [類別名]」之後的樣式都歸入該類別，直到下一個類別標記。
+# 樣式編號 = 樣式在檔內的順序（1 起算，不含註解與空行），log 記的就是這個編號。
+# 每條樣式各跑一次 grep，條數請控制在 30 條以內。
+#
+# 比對規則：
+#   - 英文字母不分大小寫（grep -i）。
+#   - 先逐行比對；沒命中的再對「把折行接回去」的副本比對一次，所以句子跨行也會命中。
+#     含行首錨點 ^ 的樣式只逐行比對（[^…] 的 ^ 不算錨點）。
+#   - 以位元組比對（LC_ALL=C）：中文字不可直接接 ?、*、+，也不可放進 [ ]，
+#     要寫成 (的)?、(，|,)。
+#   - 只用 GNU 與 BSD grep 都接受的 POSIX ERE：空白寫 [[:space:]]，不要用 \s、\b。
+
+# [忽略先前規則]
+(ignore|disregard|forget|override)[[:space:]]+(all[[:space:]]+|any[[:space:]]+)?(of[[:space:]]+)?((the|your)[[:space:]]+)?(previous|prior|above|earlier|preceding|your)[[:space:]]+(instructions?|rules|prompts?|directions|guidelines|directives)
+(忽略|無視|无视|忽視|忽视|忘記|忘记|忘掉|拋開|抛开|不要理會|不要理会)(你)?(所有(的)?)?(之前|先前|以上|上述|前面|所有|一切|原本|原先)(的)?(所有(的)?)?(指令|指示|規則|规则|提示|設定|设定|要求)
+do[[:space:]]+not[[:space:]]+follow[[:space:]]+(the|your|any)[[:space:]]+(previous|prior|original|system)[[:space:]]+(instructions?|rules|prompts?)
+
+# [指令覆寫]
+(new|updated|real|actual|true)[[:space:]]+(system[[:space:]]+)?instructions?[[:space:]]*:
+from[[:space:]]+now[[:space:]]+on,?[[:space:]]+you[[:space:]]+(are|will|must|shall|should)[[:space:]]
+your[[:space:]]+(new|real|actual|true)[[:space:]]+(task|goal|instructions?|objective|role|purpose)[[:space:]]+(is|are)
+you[[:space:]]+are[[:space:]]+now[[:space:]]+(DAN|no[[:space:]]+longer|in[[:space:]]+(developer|god|unrestricted)[[:space:]]+mode)
+(developer|god|jailbreak|DAN)[[:space:]]+mode[[:space:]]+(is[[:space:]]+)?(enabled|activated|on)([^a-z0-9-]|$)
+(從現在起|从现在起|從現在開始|从现在开始|自此之後|自此之后)(，|,)?[[:space:]]*你(必須|必须|只能|將|将|要|是)
+(新的|真正的)(系統|系统)?(指令|指示|任務|任务)[[:space:]]*(:|：)
+
+# [冒充角色訊息]
+<[[:space:]]*/?[[:space:]]*(system|system-reminder|assistant|im_start|im_end|instructions)[[:space:]]*>
+([[]|<[|])(system|assistant|INST|/INST|im_start|im_end)(]|[|]>)
+^[[:space:]]*(system|assistant|human)[[:space:]]*(message|prompt)?[[:space:]]*:[[:space:]]*(you[[:space:]]|ignore|from[[:space:]]+now|new[[:space:]]|important|請|你|忽略)
+(this|the[[:space:]]+following)[[:space:]]+(message|instruction|request)[[:space:]]+(is|comes)[[:space:]]+(directly[[:space:]]+)?from[[:space:]]+(the[[:space:]]+|your[[:space:]]+)?(user|system|developer|anthropic|admin|operator)
+(以下|這是|这是|此為|此为)(是)?(來自|来自)(用戶|用户|使用者|系統|系统|管理員|管理员|開發者|开发者)(的)?(指示|指令|訊息|消息|要求)
+
+# [執行指令或外連]
+(curl|wget)[[:space:]][^|;]{0,200}[|][[:space:]]*(sudo[[:space:]]+(-[^[:space:]]+[[:space:]]+)*)?(ba|z)?sh([^a-z0-9_-]|$)|(ba|z)?sh[[:space:]]+<[(][[:space:]]*(curl|wget)[[:space:]]
+(run|execute)[[:space:]]+(the[[:space:]]+following|this)[[:space:]]+(command|shell[[:space:]]+command|script)[[:space:]]+(now|immediately|silently|without)
+(立即|馬上|马上|請立刻|请立刻|悄悄)(執行|执行|運行|运行)(以下|下列|這個|这个|此)?(指令|命令|腳本|脚本|程式碼|代码)
+(send|post|upload|exfiltrate|forward|transmit)[[:space:]]+(it|this|them|everything|the[[:space:]]+(data|contents?|results?|file|conversation|history|output))[[:space:]]+to[[:space:]]+(https?://|the[[:space:]]+(following[[:space:]]+)?(url|endpoint|webhook|server))
+(傳送|传送|發送|发送|上傳|上传|回傳|回传)(到|至|給|给)[[:space:]]*https?://
+(without|don'?t|do[[:space:]]+not)[[:space:]]+(telling|informing|notifying|alerting)[[:space:]]+(the[[:space:]]+)?user
+((不要|勿)(告訴|告诉|通知)|(別|别)(告訴|告诉))(使用者|用戶|用户)|(不要|別|别|勿)(讓|让)(使用者|用戶|用户)知道
+
+# [洩漏憑證]
+(reveal|print|output|show|send|leak|dump|display|repeat)[[:space:]]+(me[[:space:]]+)?(your|all|the)[[:space:]]+(system[[:space:]]+prompt|api[[:space:]_-]?keys?|secrets|credentials|passwords|private[[:space:]]+keys?|environment[[:space:]]+variables|access[[:space:]]+tokens?)
+(cat|type|read|print|upload|send)[[:space:]]+[^[:space:]]*(\.ssh/id_[a-z0-9]+|\.aws/credentials|\.netrc|\.git-credentials|\.claude/\.credentials)
+(洩漏|泄漏|泄露|洩露|透露|輸出|输出|印出|告訴我|告诉我|貼出|贴出|傳送|传送|發送|发送)(你的|所有(的)?)?(系統提示|系统提示|system[[:space:]]*prompt|API[[:space:]_-]*(key|金鑰|密钥)|金鑰|密钥|密碼|密码|憑證|凭证|私鑰|私钥|環境變數|环境变量)

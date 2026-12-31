@@ -11,6 +11,14 @@
           { "type": "command", "command": "\"$HOME/ai-harness/hooks/model-downgrade-nudge.sh\"", "timeout": 10 }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "WebFetch|Read|mcp__claude-in-chrome__get_page_text|mcp__claude-in-chrome__read_page",
+        "hooks": [
+          { "type": "command", "command": "\"$HOME/ai-harness/hooks/tool-output-scan.sh\"", "timeout": 10 }
+        ]
+      }
     ]
   }
 }

@@ -56,11 +56,12 @@ echo 'source ~/ai-harness/claude_start.sh' >> ~/.zshrc
 |---|---|---|
 | `ctx-nudge.sh` | Stop | 主對話的 context 超過 40 萬 token 時提醒你壓縮或換新 session |
 | `model-downgrade-nudge.sh` | Stop | Claude Code 曾因安全機制把 Opus 換成別的模型、目前仍不是原本那個時，提醒你可以換回 |
+| `tool-output-scan.sh` | PostToolUse | 掃描 `WebFetch`、Claude in Chrome 讀網頁（`get_page_text`、`read_page`）與 `Read`（只限 `~/Downloads/`、`~/untrusted/` 下的檔案）的輸出，疑似夾帶寫給模型的指令時提醒模型不要照做；只提醒、不擋 |
 
 安裝：打開 `hooks/settings.example.json`，把要用的那個區塊（`{ … }`）加進 `~/.claude/settings.json` 裡 `hooks` 的同名事件陣列；repo 不在 `~/ai-harness` 時要改路徑。存檔後在 Claude Code 輸入 `/hooks` 確認有列出來。不用了就刪掉那個區塊。
 
-- hook 自己出錯時（例如缺少它需要的 `python3`）不會擋你工作，會顯示一行 `<hook 名>：WARN …`，表示那次沒有檢查。例外：執行超過設定的 `timeout`（範例為 10 秒）會被 Claude Code 中止，這時不會有 WARN，操作照常放行。
-- 記錄檔寫在 `$CC_LOG_DIR`。從沒有載入 `claude_start.sh` 的環境啟動 Claude Code 時沒有這個變數，就不寫檔：`ctx-nudge.sh` 與 `model-downgrade-nudge.sh` 會因此無法記住提醒過，符合條件時每次回覆結束都重複提醒。
+- hook 自己出錯時（例如缺少它需要的 `python3`）不會擋你工作，會顯示一行 `<hook 名>：WARN …`。寫著「未檢查」或「未掃描」表示那次沒有檢查；`tool-output-scan.sh` 的其他 WARN 表示有掃，但沒有完整掃描（例如輸出過長時只掃前 200KB），或有命中但組不出完整提醒。例外：執行超過設定的 `timeout`（範例為 10 秒）會被 Claude Code 中止，這時不會有 WARN，操作照常放行。
+- 記錄檔寫在 `$CC_LOG_DIR`。從沒有載入 `claude_start.sh` 的環境啟動 Claude Code 時沒有這個變數，就不寫檔：`ctx-nudge.sh` 與 `model-downgrade-nudge.sh` 會因此無法記住提醒過，符合條件時每次回覆結束都重複提醒；`tool-output-scan.sh` 只用它寫 log，掃描與提醒照常。
 
 ## 設定
 
