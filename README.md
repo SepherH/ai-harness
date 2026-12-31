@@ -29,6 +29,7 @@ echo 'source ~/ai-harness/claude_start.sh' >> ~/.zshrc
 | `whereami` | 印出 repo、submodule、分支與變更數 |
 | `/code-review` | commit 前審查：機械檢查加一位獨立審查員，列出問題後等你決定；你明確同意才 commit |
 | `/review-fix` | 審查後直接修必修的問題，修到再審通過；開頭會問一次要不要 commit，也可直接帶 `--fix-only`（不動 git）、`--commit` 或 `--push` |
+| `/commit` | 快速 commit：先掃 debug 程式碼與敏感檔，再產生 commit message 給你看，你明確同意才 commit；不做深度審查、不 push |
 | `crcheck` | 機械檢查：shell、Python、JS、PHP、JSON、YAML 等語法，金鑰，debug 殘留，Go 的 vet 與測試；也可單獨執行 |
 | `ipinfo`、`/ipinfo` | 查單一 IP 的組織與位置 |
 | `domaininfo`、`/domaininfo` | 查網域註冊資訊 |
@@ -53,12 +54,13 @@ echo 'source ~/ai-harness/claude_start.sh' >> ~/.zshrc
 
 | hook | 事件 | 用途 |
 |---|---|---|
+| `ctx-nudge.sh` | Stop | 主對話的 context 超過 40 萬 token 時提醒你壓縮或換新 session |
 | `model-downgrade-nudge.sh` | Stop | Claude Code 曾因安全機制把 Opus 換成別的模型、目前仍不是原本那個時，提醒你可以換回 |
 
 安裝：打開 `hooks/settings.example.json`，把要用的那個區塊（`{ … }`）加進 `~/.claude/settings.json` 裡 `hooks` 的同名事件陣列；repo 不在 `~/ai-harness` 時要改路徑。存檔後在 Claude Code 輸入 `/hooks` 確認有列出來。不用了就刪掉那個區塊。
 
-- hook 自己出錯時（例如缺 `jq`）不會擋你工作，會顯示一行 `<hook 名>：WARN …`，表示那次沒有檢查。例外：執行超過設定的 `timeout`（範例為 10 秒）會被 Claude Code 中止，這時不會有 WARN，操作照常放行。
-- 記錄檔寫在 `$CC_LOG_DIR`。從沒有載入 `claude_start.sh` 的環境啟動 Claude Code 時沒有這個變數，就不寫檔，`model-downgrade-nudge.sh` 會因此無法記住提醒過，每次回覆結束都重複提醒。
+- hook 自己出錯時（例如缺少它需要的 `python3`）不會擋你工作，會顯示一行 `<hook 名>：WARN …`，表示那次沒有檢查。例外：執行超過設定的 `timeout`（範例為 10 秒）會被 Claude Code 中止，這時不會有 WARN，操作照常放行。
+- 記錄檔寫在 `$CC_LOG_DIR`。從沒有載入 `claude_start.sh` 的環境啟動 Claude Code 時沒有這個變數，就不寫檔：`ctx-nudge.sh` 與 `model-downgrade-nudge.sh` 會因此無法記住提醒過，符合條件時每次回覆結束都重複提醒。
 
 ## 設定
 

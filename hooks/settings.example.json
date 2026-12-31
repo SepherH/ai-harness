@@ -3,6 +3,11 @@
     "Stop": [
       {
         "hooks": [
+          { "type": "command", "command": "\"$HOME/ai-harness/hooks/ctx-nudge.sh\"", "timeout": 10 }
+        ]
+      },
+      {
+        "hooks": [
           { "type": "command", "command": "\"$HOME/ai-harness/hooks/model-downgrade-nudge.sh\"", "timeout": 10 }
         ]
       }
