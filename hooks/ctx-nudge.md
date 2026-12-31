@@ -6,7 +6,7 @@ Claude Code 的 Stop hook：主對話的 context 用量超過門檻時，提醒�
 
 ## 什麼時候會觸發
 
-每次 Claude 回覆結束時（包括被其他 Stop hook 要求繼續之後的那幾次），讀 transcript 尾端 400 行，取最後一筆主對話（非子代理）的 assistant 訊息，把 `input_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens` 相加；**大於** 400000 就提醒。每個 session 只提醒一次。
+每次 Claude 回覆結束時（包括被其他 Stop hook 要求繼續之後的那幾次），如果這個 session 還沒有「已提醒過」的標記檔，就讀 transcript 尾端 400 行，取最後一筆主對話（非子代理）的 assistant 訊息，把 `input_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens` 相加；**大於** 400000 就提醒。每個 session 只提醒一次。
 
 門檻可用環境變數 `CTX_NUDGE_LIMIT` 改，接受 1 到 15 位、開頭不是 0 的整數；其他值一律當成 400000。
 
@@ -16,7 +16,7 @@ Claude Code 的 Stop hook：主對話的 context 用量超過門檻時，提醒�
 
 ## 故障時
 
-永遠 exit 0，不影響 Claude Code；例外只有「限制」寫的一種情況：zsh 載入不了 `zsh/system` 模組，transcript 又在途中被換成 FIFO 時會卡住。缺 `jq` 或 `tail`、輸入不正確、transcript 不可讀（包括上層目錄沒有進入權限，或路徑中有連不到目標的 symlink，或查完到開檔之間被換成不是一般檔的東西）、transcript 的檔名含非 ASCII 字元（見「限制」）或解析失敗時，會顯示一行 `ctx-nudge：WARN …`，表示這次沒有檢查；原因沒排除前，每次回覆結束都會顯示。transcript 不存在（包括查完到開檔之間剛好被刪除）不算故障，不會顯示任何東西：Claude Code 是非同步寫入它，也可以設定成不寫。
+永遠 exit 0，不影響 Claude Code；例外只有「限制」寫的一種情況：zsh 載入不了 `zsh/system` 模組，transcript 又在途中被換成 FIFO 時會卡住。缺 `jq` 或 `tail`、輸入不正確、transcript 不可讀（包括上層目錄沒有進入權限，或路徑中有連不到目標的 symlink，或查完到開檔之間被換成不是一般檔的東西）、transcript 的檔名含非 ASCII 字元（見「限制」）或解析失敗時，會顯示一行 `ctx-nudge：WARN …`，表示這次沒有檢查；原因沒排除前，每次回覆結束都會顯示；例外是標記檔已存在（已提醒過）的 session：hook 不再讀 transcript，所以不會有 transcript 相關的 WARN。transcript 不存在（包括查完到開檔之間剛好被刪除）不算故障，不會顯示任何東西：Claude Code 是非同步寫入它，也可以設定成不寫。
 
 ## 寫了哪些檔
 

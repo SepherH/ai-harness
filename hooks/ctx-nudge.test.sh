@@ -53,6 +53,15 @@ expect() {
   if [[ $RC == 0 && "$OUT" == "$want" && ! -s $ROOT/err ]]; then ok "$1"
   else bad "$1" "rc=0 $want" "rc=$RC $OUT stderr=$(cat "$ROOT/err")"; fi
 }
+# 測試自己開 FIFO 用：$1=存描述子的變數名 $2=絕對路徑，其餘=sysopen 的選項
+# sysopen 開不了含非 ASCII 字元的路徑（TMPDIR 可能含這種字元），所以先進入目錄再給相對路徑，開完回到工作目錄
+openfd() {
+  local rc
+  cd -qP -- "${2:h}" || return
+  sysopen "${@:3}" -u $1 -- "./${2:t}"; rc=$?
+  cd -q -- "$ROOT/cwd" || return
+  return $rc
+}
 # 只含指定工具的 PATH 目錄；用包裝檔而非 symlink，工具才找得到自己的資源
 tools() {
   local d=$ROOT/bin/$1 t; shift
@@ -253,7 +262,7 @@ hook CC_LOG_DIR="$ROOT/l2"; expect '狀態檔與 log 的位置被目錄占用 �
 mkdir -p -- "$ROOT/l3/ctx-nudge"; mkfifo "$ROOT/l3/ctx-nudge/s-ro" "$ROOT/l3/ctx-nudge.log"
 hook CC_LOG_DIR="$ROOT/l3"; expect '狀態檔與 log 是 FIFO → 照樣提醒，不卡住' "$(nudge 450000)"
 # 有讀者時開檔會成功，擋得住的只有開檔前的檢查
-d=$ROOT/l3r; mkdir -- "$d"; mkfifo "$d/ctx-nudge.log"; sysopen -r -o nonblock -u rfd "$d/ctx-nudge.log"
+d=$ROOT/l3r; mkdir -- "$d"; mkfifo "$d/ctx-nudge.log"; openfd rfd "$d/ctx-nudge.log" -r -o nonblock
 input s-ro; hook CC_LOG_DIR="$d"; expect 'log 原本就是有讀者的 FIFO → 照樣提醒' "$(nudge 450000)"
 got=; sysread -i $rfd got 2>/dev/null; exec {rfd}<&-
 is 'log 原本就是有讀者的 FIFO → 讀者沒有收到東西' '' "$got"
@@ -341,7 +350,7 @@ is '途中 log 被換成 FIFO（沒有讀者）→ 確實換過，原檔不變' 
 # 已知限制：有讀者時開檔會成功，那一行會送給讀者；FIFO 已滿時丟掉
 for k in reader full; do
   d=$ROOT/race-fifo$k; mkdir -- "$d"; print old > "${d:?}/ctx-nudge.log"; mkfifo "$d/pipe"
-  sysopen -r -o nonblock -u rfd "$d/pipe"; sysopen -w -o nonblock -u wfd "$d/pipe"
+  openfd rfd "$d/pipe" -r -o nonblock; openfd wfd "$d/pipe" -w -o nonblock
   if [[ $k == full ]]; then
     while syswrite -o $wfd -- "${(l:4096::x:)}" 2>/dev/null; do :; done
     while syswrite -o $wfd x 2>/dev/null; do :; done
@@ -380,7 +389,7 @@ trswap() {
   is "途中 transcript $3：確實換過" 0 "$([[ -f $t.old || ! -x ${t:h} ]]; print $?)"
 }
 t=$ROOT/swap-fifo/t-swap; trswap fifo "mkfifo '$t'" '被換成 FIFO（沒有寫入者）→ WARN，不卡住' "$BADTR"
-mkfifo "$ROOT/wpipe"; sysopen -r -o nonblock -u rfd "$ROOT/wpipe"; sysopen -w -o nonblock -u wfd "$ROOT/wpipe"
+mkfifo "$ROOT/wpipe"; openfd rfd "$ROOT/wpipe" -r -o nonblock; openfd wfd "$ROOT/wpipe" -w -o nonblock
 asst 450000 >&${wfd:?}
 t=$ROOT/swap-fifow/t-swap; trswap fifow "mv '$ROOT/wpipe' '$t'" '被換成 FIFO（有寫入者）→ WARN，不卡住' "$BADTR"
 exec {wfd}>&- {rfd}<&-
