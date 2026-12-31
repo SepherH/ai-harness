@@ -17,7 +17,7 @@ maxTurns: 80
 **回報 schema（唯一允許的格式）**：
 
 ```
-LABEL: <模型>-worker-<effort>-<工作 slug>   ← 與派工時 description 的 label 逐字相同
+LABEL: <工作名稱>                            ← prompt 有指定就照抄；沒指定就用一句短語自取，讓主控認得是哪一件
 STATUS: DONE | PARTIAL | BLOCKED
 VERIFIED: <指令> → <數字>                    ← 一行一項；只有敘述沒有數字視同未驗證，主控退回
 BLOCKERS: none | <一句話>

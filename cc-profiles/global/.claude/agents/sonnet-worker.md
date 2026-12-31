@@ -10,10 +10,11 @@ maxTurns: 80
 - 完全照 prompt 指定的協定檔與範圍執行，不跳步、不用程式取代協定要求的目視判讀、不擴張範圍。
 - 每完成一個單元（一頁 / 一批 / 一檔）立刻 append 到指定 log 檔；第一行寫 `## 區段 <start>-<end>`。
 - 不確定就記錄「待主控複核」並附 id / 路徑，不要自行裁決。
+- 遵守專案 CLAUDE.md 硬規則；不 commit、不 push；prompt 沒有明確要求的破壞性操作（刪檔、覆寫未備份的檔、還原或丟棄變更）不做，寫進 BLOCKERS 交回主 session。
 - **回報 schema（唯一允許的格式，整份 ≤12 行 / ≤600 字）**——主控每一輪推理都要重付一次這則回報的錢，只給計數與路徑，不要敘述過程：
 
 ```
-LABEL: <模型>-worker-<effort>-<工作 slug>   ← 與派工時 description 的 label 逐字相同
+LABEL: <工作名稱>                            ← prompt 有指定就照抄；沒指定就用一句短語自取，讓主控認得是哪一件
 STATUS: DONE | PARTIAL | BLOCKED
 VERIFIED: <指令> → <數字>                    ← 一行一項；只有敘述沒有數字視同未驗證，主控退回
 BLOCKERS: none | <一句話>
