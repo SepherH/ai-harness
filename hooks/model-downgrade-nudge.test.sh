@@ -2,7 +2,7 @@
 # model-downgrade-nudge.sh 的測試：./model-downgrade-nudge.test.sh；結尾印通過 / 失敗數，有失敗 rc=1
 # 需要 python3。只寫自建的暫存目錄，HOME 與 CC_LOG_DIR 都指到裡面
 emulate -L zsh
-zmodload zsh/zselect || exit 1
+zmodload zsh/zselect zsh/system || exit 1
 umask 022
 
 H=${0:A:h}/model-downgrade-nudge.sh
@@ -216,6 +216,8 @@ if (( EUID )); then
   chmod 200 "$STATE/s-dup"
   check '狀態檔可寫但不可讀 → 照樣提醒' s-dup "$(nudge claude-opus-5 claude-opus-4-6)"
   chmod 600 "$STATE/s-dup"
+  print -r -- claude-opus-4-6 > "${STATE:?}/s-rdonly"; chmod 400 "$STATE/s-rdonly"
+  check '狀態檔可讀但不可寫 → 仍可去重' s-rdonly ''
   is '讀不到的狀態檔不加寫' $'*\nclaude-opus-4-6' "$(cat "$STATE/s-dup")"
 else
   print -- '  略過：以 root 執行，無法造出沒有讀取權限的檔'
@@ -277,6 +279,60 @@ input s-utf8 "$ROOT/中文"; hook LC_ALL=C PATH="$d"; expect '語系不是 UTF-8
 input s-utf8u "$ROOT/"'\u4e2d\u6587'; hook LC_ALL=C PATH="$d"; expect '語系不是 UTF-8 時，以 \u 跳脫的中文路徑仍正確讀取' "$N58"
 is 'hook 兩次都開了 UTF-8 模式' $'1\n1' "$(cat "$ROOT/utf8mode")"
 
+# 其他非 ASCII 路徑：$enc 涵蓋 0x80 到 0xbf 每個位元組，另有不是合法 UTF-8 的檔名（檔案系統可能不收，那時略過）
+enc=; for i in {128..191}; do enc+="\\303\\$(( [##8] i ))"; done; enc=$(printf "$enc")
+mkdir -- "$ROOT/路徑"; n=0
+for v in "$enc" $'x\xff\x83\xa0y' '含 空白 的紀錄'; do
+  if ! cat "$T" 2>/dev/null > "${ROOT:?}/路徑/$v"; then print -r -- "  略過：檔案系統不收檔名 ${(V)v}"; continue; fi
+  input s-path$(( ++n )) "$ROOT/路徑/$v"; hook LC_ALL=C; expect "transcript 路徑含「${(V)v[1,12]}」→ 正確讀取" "$N58"
+done 2>/dev/null
+cat "$T" > "${ROOT:?}/路徑/t.jsonl"
+input s-home '~/t.jsonl'; hook LC_ALL=C HOME="$ROOT/路徑"; expect 'HOME 含中文、路徑以 ~/ 開頭 → 正確讀取' "$N58"
+input s-nonex "$ROOT/路徑/無"; hook LC_ALL=C; expect 'transcript 路徑含中文、不存在 → 無輸出' ''
+input s-nondir "$ROOT/路徑"; hook LC_ALL=C; expect 'transcript 路徑含中文、是目錄 → WARN' "$BADTR"
+mkfifo "$ROOT/路徑/管"; input s-nonfifo "$ROOT/路徑/管"; hook LC_ALL=C; expect 'transcript 路徑含中文、是 FIFO → WARN，不卡住' "$BADTR"
+for v in '\ud800' '中\u0000'; do
+  input s-badpath "$ROOT/路徑/$v"; hook; expect "transcript 路徑無法轉成檔名（$v）→ WARN（已知限制）" "$BADTR"
+done
+input s-null /dev/null; hook; expect 'transcript 是裝置檔 → WARN' "$BADTR"
+ln -s "$T" "$ROOT/tr-link"; input s-trlink "$ROOT/tr-link"; hook; expect 'transcript 是指向一般檔的 symlink → 照常讀' "$N58"
+ln -s "$ROOT/nowhere" "$ROOT/tr-dangling"
+input s-trdang "$ROOT/tr-dangling"; hook; expect 'transcript 是懸空的 symlink → WARN' "$BADTR"
+input s-trdangdir "$ROOT/tr-dangling/t.jsonl"; hook; expect 'transcript 的上層是懸空的 symlink → 無輸出（已知限制）' ''
+# 一開始就是 FIFO 時根本不該開它：開了會放行正在等讀者的寫入者
+mkfifo "$ROOT/trwait"; ( print keep > "$ROOT/trwait" ) 2>/dev/null & wpid=$!
+zselect -t 20
+input s-trwait "$ROOT/trwait"; hook; expect 'transcript 是有寫入者在等的 FIFO → WARN' "$BADTR"
+zselect -t 20
+is '寫入者仍在等，沒有被放行' 0 "$(kill -0 $wpid 2>/dev/null; print $?)"
+kill $wpid 2>/dev/null; wait $wpid 2>/dev/null
+
+# 檢查之後、開檔之前被換掉：用副本，在取得類型之後執行 $AT_OPEN
+sed 's/^        mode = os[.]stat(path)[.]st_mode$/&; os.system(os.environ["AT_OPEN"])/' "$H" > "${ROOT:?}/tropen.sh"; chmod +x "$ROOT/tropen.sh"
+is '（副本在開檔之前有插入替換動作）' 1 "$(grep -c 'AT_OPEN' "$ROOT/tropen.sh")"
+realH=$H H=$ROOT/tropen.sh
+for v in swap 換掉; do
+  t=$ROOT/$v.jsonl
+  # $1=說明 $2=替換動作 $3=期望；每次先放好一般檔
+  trswap() { rm -f -- "${t:?}"; cat "$T" > "${t:?}"; input s-trswap$(( ++n )) "$t"; hook AT_OPEN="$2"; expect "開檔前 $v.jsonl $1" "$3" }
+  trswap '沒有被換掉 → 照常讀' : "$N58"
+  trswap '被換成 FIFO → WARN，不卡住' "rm '$t'; mkfifo '$t'" "$BADTR"
+  is "（$v.jsonl 確實換成 FIFO）" 0 "$([[ -p $t ]]; print $?)"
+  trswap '被換成裝置檔 → WARN' "rm '$t'; ln -s /dev/null '$t'" "$BADTR"
+  trswap '被換成目錄 → WARN' "rm '$t'; mkdir '$t'" "$BADTR"; rmdir -- "$t"
+  trswap '消失 → 無輸出' "rm '$t'" ''
+  trswap '被換成懸空的 symlink → WARN' "rm '$t'; ln -s '$ROOT/nowhere' '$t'" "$BADTR"
+  # 有寫入者與內容的 FIFO：不等檔尾，也不讀走內容
+  mkfifo "$ROOT/trpipe"
+  sysopen -r -o nonblock -u rfd "$ROOT/trpipe"; sysopen -w -o nonblock -u wfd "$ROOT/trpipe"
+  print -r -u $wfd -- keep
+  trswap '被換成有寫入者與內容的 FIFO → WARN，不卡住' "mv '$ROOT/trpipe' '$t'" "$BADTR"
+  exec {wfd}>&-; got=; while sysread -i $rfd chunk 2>/dev/null; do got+=$chunk; done; exec {rfd}<&-
+  is "開檔前 $v.jsonl 被換成有寫入者與內容的 FIFO → 沒有讀走" keep$'\n' "$got"
+  rm -f -- "${t:?}"
+done
+H=$realH
+
 print -- '--- CC_LOG_DIR ---'
 input s-nolog
 for v in '' rel/logs; do
@@ -292,6 +348,29 @@ input s-ro; mkdir -p -- "$ROOT/l2/model-downgrade-nudge/s-ro" "$ROOT/l2/model-do
 hook CC_LOG_DIR="$ROOT/l2"; expect '狀態檔與 log 的位置被目錄占用 → 照樣提醒' "$N58"
 mkdir -p -- "$ROOT/l3/model-downgrade-nudge"; mkfifo "$ROOT/l3/model-downgrade-nudge/s-ro" "$ROOT/l3/model-downgrade-nudge.log"
 hook CC_LOG_DIR="$ROOT/l3"; expect '狀態檔與 log 是 FIFO → 照樣提醒，不卡住' "$N58"
+
+# 路徑含非 ASCII 位元組：zsh 內部會轉義其中一部分（0x83 到 0xa2），所以除了中文，也用上面的 $enc 涵蓋 0x80 到 0xbf 每個位元組
+# 檔案系統可能不收不是合法 UTF-8 的檔名（例如 macOS），那時略過該項
+mkdir -- "$ROOT/enc"; n=0
+for v in 記錄 '含 空白 的記錄' 'a b' "$enc" $'x\xff\x83\xa0y'; do
+  d=$ROOT/enc/$v
+  if ! mkdir -- "$d" 2>/dev/null; then print -r -- "  略過：檔案系統不收檔名 ${(V)v}"; continue; fi
+  (( ++n ))
+  input s-enc "$ROOT/中文"; hook CC_LOG_DIR="$d/新"; expect "CC_LOG_DIR 含「${(V)v[1,12]}」、transcript 路徑含中文 → 提醒" "$N58"
+  hook CC_LOG_DIR="$d/新"; expect 'CC_LOG_DIR 同上，第二次 → 無輸出' ''
+  IN=x; hook CC_LOG_DIR="$d/新"; expect 'CC_LOG_DIR 同上，輸入異常 → WARN' "$BADIN"
+  is 'CC_LOG_DIR 同上 → 狀態檔、提醒與 WARN 的 log 各一行' '1 1 1' \
+    "$(grep -c . "$d/新/model-downgrade-nudge/s-enc") $(grep -c ' sid=s-enc ' "$d/新/model-downgrade-nudge.log") $(grep -c ' WARN ' "$d/新/model-downgrade-nudge.log")"
+done
+is '沒有寫到名稱相近的其他目錄' $n "$(print -rl -- "$ROOT"/enc/*(ND) | grep -c .)"
+d=$ROOT/enc/連結; ln -s "$ROOT/enc/記錄" "$d"
+input s-encln; hook CC_LOG_DIR="$d"; expect 'CC_LOG_DIR 含中文且本身是 symlink → 提醒' "$N58"
+is 'CC_LOG_DIR 含中文且本身是 symlink → 狀態檔與 log 照常寫' '1 1' "$(grep -c . "$d/model-downgrade-nudge/s-encln") $(grep -c ' sid=s-encln ' "$d/model-downgrade-nudge.log")"
+d=$ROOT/enc/鎖; mkdir -- "$d"; print keep > "${d:?}.target"; ln -s "$d.target" "$d/model-downgrade-nudge.log"
+input s-encsym; hook CC_LOG_DIR="$d"; expect 'CC_LOG_DIR 含中文、log 是 symlink → 照樣提醒' "$N58"
+is 'CC_LOG_DIR 含中文、log 是 symlink → 目標內容不變' keep "$(cat "$d.target")"
+d=$ROOT/enc/管; mkdir -- "$d"; mkfifo "$d/model-downgrade-nudge.log"
+input s-encfifo; hook CC_LOG_DIR="$d"; expect 'CC_LOG_DIR 含中文、log 是 FIFO → 照樣提醒，不卡住' "$N58"
 
 # symlink：不透過它寫到別處，提醒照常
 for k in old dangling; do
@@ -329,6 +408,75 @@ mkdir -- "$ROOT/real-logs"; ln -s "$ROOT/real-logs" "$ROOT/ln-logs"
 input s-lnroot; hook CC_LOG_DIR="$ROOT/ln-logs"; expect 'CC_LOG_DIR 本身是 symlink → 提醒' "$N58"
 is 'CC_LOG_DIR 本身是 symlink → 狀態檔與 log 照常寫' '1 1' "$(grep -c . "$ROOT/real-logs/model-downgrade-nudge/s-lnroot") $(grep -c ' sid=s-lnroot ' "$ROOT/real-logs/model-downgrade-nudge.log")"
 
+mkdir -p -- "$ROOT/pd/sub"; ln -s "$ROOT/pd/sub" "$ROOT/ln-sub"
+input s-dots; hook CC_LOG_DIR="$ROOT/ln-sub/../logs"; expect 'CC_LOG_DIR 在 symlink 之後有 .. → 提醒' "$N58"
+is 'CC_LOG_DIR 在 symlink 之後有 .. → 寫到實際的位置' '1 1' "$(grep -c . "$ROOT/pd/logs/model-downgrade-nudge/s-dots") $(grep -c ' sid=s-dots ' "$ROOT/pd/logs/model-downgrade-nudge.log")"
+d=$ROOT/hard; mkdir -p -- "$d/model-downgrade-nudge"; print keep > "${d:?}.target"
+ln "$d.target" "$d/model-downgrade-nudge/s-hard"; ln "$d.target" "$d/model-downgrade-nudge.log"
+input s-hard; hook CC_LOG_DIR="$d"; expect '狀態檔與 log 是 hard link → 提醒' "$N58"
+is '狀態檔與 log 是 hard link → 會寫進原檔（已知限制）' $'3\nkeep\nclaude-opus-4-8' "$(grep -c . "$d.target")"$'\n'"$(head -n 2 "$d.target")"
+
+# 途中被換掉：檢查與開檔之間沒有外部指令可以攔，所以用副本，在各步驟之前執行 $AT_<步驟>
+sed -e 's/^  cd -qP -- "[$]dir\/model/  eval "$AT_CD"; &/' -e 's/^  cd -[qP]* -- "[$]dir"/  eval "$AT_LOGCD"; &/' -e 's/^  zstat -A here /  eval "$AT_CMP"; &/' \
+  -e 's/^  _mdn_open -r -o /  eval "$AT_READ"; &/' -e 's/^  _mdn_open -r -a /  eval "$AT_WRITE"; &/' \
+  -e 's/^  _mdn_open -a /  eval "$AT_LOG"; &/' "$H" > "${ROOT:?}/swap.sh"; chmod +x "$ROOT/swap.sh"
+is '（副本的六個步驟之前都有插入替換動作）' 6 "$(grep -c '^  eval "$AT_[A-Z]*"; ' "$ROOT/swap.sh")"
+realH=$H H=$ROOT/swap.sh
+# $1=名稱：建立 log 目錄 $d、狀態目錄 $sd，並設好輸入
+race() { d=$ROOT/race-$1; sd=$d/model-downgrade-nudge; mkdir -p -- "$sd"; input s-race }
+for k in old dangling; do
+  race log-$k; [[ $k == old ]] && print keep > "${d:?}.target"
+  hook CC_LOG_DIR="$d" AT_LOG="ln -s '$d.target' '$d/model-downgrade-nudge.log'"
+  expect "途中 log 被換成 symlink（$k）→ 照樣提醒" "$N58"
+  is "途中 log 被換成 symlink（$k）→ 沒有寫到目標" "0 ${${(M)k:#old}:+keep}" "$([[ -h $d/model-downgrade-nudge.log ]]; print $?) $(cat "$d.target" 2>/dev/null)"
+  race write-$k; [[ $k == old ]] && print keep > "${d:?}.target"
+  hook CC_LOG_DIR="$d" AT_WRITE="ln -s '$d.target' '$sd/s-race'"
+  expect "加寫前狀態檔被換成 symlink（$k）→ 照樣提醒" "$N58"
+  is "加寫前狀態檔被換成 symlink（$k）→ 沒有寫到目標" "0 ${${(M)k:#old}:+keep}" "$([[ -h $sd/s-race ]]; print $?) $(cat "$d.target" 2>/dev/null)"
+done
+race logdir; mkdir -- "$d.target"
+hook CC_LOG_DIR="$d" AT_LOG="mv '$d' '$d.moved'; ln -s '$d.target' '$d'"
+expect '進入後 CC_LOG_DIR 被換掉 → 照樣提醒' "$N58"
+is '進入後 CC_LOG_DIR 被換掉 → log 寫在原本的目錄（已知限制）' '1 ' "$(grep -c ' sid=s-race ' "$d.moved/model-downgrade-nudge.log") $(print -rl -- "$d.target"/*(ND))"
+race logcd
+hook CC_LOG_DIR="$d" AT_LOGCD="mv '$d' '$d.moved'"
+expect '進入前 CC_LOG_DIR 消失 → 照樣提醒' "$N58"
+is '進入前 CC_LOG_DIR 消失 → 不寫 log，也不寫到目前目錄' '' "$(print -rl -- "$d"(N) "$d.moved"/*.log(N) "$ROOT"/cwd/*(ND))"
+race read; print -r -- claude-opus-4-8 > "${d:?}.target"
+hook CC_LOG_DIR="$d" AT_READ="ln -s '$d.target' '$sd/s-race'"
+expect '讀取前狀態檔被換成 symlink（目標像已提醒過）→ 不採用，照樣提醒' "$N58"
+is '讀取前狀態檔被換成 symlink → 目標內容不變' claude-opus-4-8 "$(cat "$d.target")"
+# FIFO：nofollow 不擋它。沒有另一端時不得卡住；有另一端時不讀也不寫
+for k in LOG:model-downgrade-nudge.log WRITE:model-downgrade-nudge/s-race READ:model-downgrade-nudge/s-race; do
+  f=${k#*:} k=${k%%:*}
+  race fifo-$k; hook CC_LOG_DIR="$d" AT_$k="mkfifo '$d/$f'"
+  expect "$k 之前被換成 FIFO → 照樣提醒，不卡住" "$N58"
+  is "（$k 之前確實換成 FIFO）" 0 "$([[ -p $d/$f ]]; print $?)"
+  race fifo2-$k; mkfifo "$d/pipe"
+  sysopen -r -o nonblock -u rfd "$d/pipe"; sysopen -w -o nonblock -u wfd "$d/pipe"
+  print -r -u $wfd -- claude-opus-4-8
+  hook CC_LOG_DIR="$d" AT_$k="mv '$d/pipe' '$d/$f'"
+  expect "$k 之前被換成有讀者與內容的 FIFO → 照樣提醒" "$N58"
+  exec {wfd}>&-; got=; while sysread -i $rfd chunk 2>/dev/null; do got+=$chunk; done; exec {rfd}<&-
+  is "$k 之前被換成有讀者與內容的 FIFO → 沒有讀走或寫入" claude-opus-4-8$'\n' "$got"
+done
+# 狀態目錄：目標裡同名的檔像已提醒過（讀到就不會提醒），或是別的內容（寫到就會多一行）
+for k in CD READ WRITE; do
+  for v in claude-opus-4-8 keep; do
+    race dir-$k-$v; mkdir -- "$d.target"; print -r -- $v > "${d:?}.target/s-race"
+    hook CC_LOG_DIR="$d" AT_$k="mv '$sd' '$d/moved'; ln -s '$d.target' '$sd'"
+    expect "$k 之前狀態目錄被換成 symlink（$v）→ 照樣提醒" "$N58"
+    is "$k 之前狀態目錄被換成 symlink（$v）→ 目標內容不變" "0 $v" "$([[ -h $sd ]]; print $?) $(cat "$d.target"/*(ND))"
+    [[ $k == CD ]] && w= || w=claude-opus-4-8
+    is "$k 之前狀態目錄被換成 symlink（$v）→ 已進入的才寫，且寫在原本的目錄" "$w" "$(cat "$d/moved/s-race" 2>/dev/null)"
+  done
+done
+race dirback; mkdir -- "$d.target"
+hook CC_LOG_DIR="$d" AT_CD="mv '$sd' '$d/moved'; ln -s '$d.target' '$sd'" AT_CMP="rm '$sd'; mv '$d/moved' '$sd'"
+expect '進入時狀態目錄是 symlink、隨即換回 → 照樣提醒' "$N58"
+is '進入時狀態目錄是 symlink、隨即換回 → 目標沒有新檔' '1 ' "$([[ -h $sd ]]; print $?) $(print -rl -- "$d.target"/*(ND))"
+H=$realH
+
 # mkdir 前面插一支會留下紀錄的包裝：不該寫檔時連建目錄都不可以嘗試
 d=$(tools spymkdir python3 mkdir); real=$(whence -p mkdir)
 print -r -- "#!/bin/sh"$'\n'"echo x >> '$ROOT/mkdir.log'; exec '$real' \"\$@\"" > "${d:?}/mkdir"
@@ -358,11 +506,25 @@ rm -- "${ROOT:?}/cwd/json.py"
 # python3 前面插一支記下環境的包裝，確認同名變數沒有被改寫後傳給子程式
 d=$(tools spy python3 mkdir); real=$(whence -p python3)
 print -r -- "#!/bin/sh"$'\n'"/usr/bin/env >> '$ROOT/env'; exec '$real' \"\$@\"" > "${d:?}/python3"
-names=(dir state line value opus found sid orig cur code now)
+names=(dir state line value opus found sid orig cur code now fd mode here item)
 check '呼叫者匯出同名變數（含很大的值）→ 不受影響' s-env "$N58" \
   PATH="$d" ${^names}=ORIG "input=${(l:100000::x:)}" IFS=- LANG=xx LC_ALL=C GREP_OPTIONS=-v
 is '子程式的環境裡沒有被改寫的同名變數' '' "$(grep -E "^(${(j:|:)names})=" "$ROOT/env" | grep -v '=ORIG$')"
 is '（上一項確實有記到環境）' 0 "$(grep -q '^LANG=xx$' "$ROOT/env"; print $?)"
+
+check '呼叫者匯出與 zsh/system 參數同名的變數 → 照樣提醒' s-sysenv "$N58" errnos=x sysparams=x
+is '呼叫者匯出與 zsh/system 參數同名的變數 → 狀態檔照寫' claude-opus-4-8 "$(cat "$STATE/s-sysenv")"
+# 副本改成載入不存在的模組，模擬載入失敗
+realH=$H H=$ROOT/nomod.sh
+for m in system stat; do
+  sed "s,zmodload -F zsh/$m ,zmodload -F zsh/nosuch ," "$realH" > "${H:?}"; chmod +x "$H"
+  is "（副本改到 zsh/$m 的載入）" 1 "$(grep -c 'zmodload -F zsh/nosuch ' "$H")"
+  d=$ROOT/nomod-$m
+  for i in 1 2; do input s-nomod; hook CC_LOG_DIR="$d"; expect "zsh/$m 載入失敗（第 $i 次）→ 每次都提醒" "$N58"; done
+  IN=x; hook CC_LOG_DIR="$d"; expect "zsh/$m 載入失敗時 WARN 照印" "$BADIN"
+  is "zsh/$m 載入失敗 → 完全不寫檔" 1 "$([[ -e $d ]]; print $?)"
+done
+H=$realH
 
 print -- '--- 沒有多寫檔案 ---'
 is 'HOME、暫存目錄、工作目錄都沒有多出檔案' 't.jsonl' "$(print -r -- "$HOME"/*(ND:t) "$TMPDIR"/*(ND) "$ROOT"/cwd/*(ND))"
